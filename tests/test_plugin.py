@@ -39,6 +39,7 @@ class PluginBundle(XBTestCase):
                 ".claude-plugin/plugin.json",
                 ".codex-plugin/plugin.json",
                 "README.md",
+                "LICENSE",
                 "docs/contract.md",
                 "docs/design.md",
                 "skills/xbridge/SKILL.md",

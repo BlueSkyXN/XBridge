@@ -29,7 +29,7 @@ XBridge 是一个供 Claude Code 和 Codex 使用的本地插件。它可以把�
 
 ### 从 GitHub 安装
 
-需要仓库读取权限，且本机 Git 已能访问该仓库。按目标宿主选择一组命令，安装后新开会话使用插件。
+安装插件需要 Git，无需登录 GitHub。按目标宿主选择一组命令，安装后新开会话使用插件。
 
 ```sh
 # Claude Code
@@ -38,12 +38,12 @@ claude plugin install xbridge@xbridge-marketplace
 claude plugin details xbridge
 
 # Codex
-codex plugin marketplace add https://github.com/BlueSkyXN/XBridge.git --ref v0.1.0
+codex plugin marketplace add https://github.com/BlueSkyXN/XBridge.git
 codex plugin add xbridge@xbridge-marketplace
 codex plugin list --marketplace xbridge-marketplace --json
 ```
 
-Codex 示例固定在 v0.1.0。若没有配置 Git 访问，可从 [Release](https://github.com/BlueSkyXN/XBridge/releases/latest) 下载插件包，按下面的方法加载。
+上述命令使用仓库的默认分支。若要使用固定版本，或本机没有 Git，可从 [Releases](https://github.com/BlueSkyXN/XBridge/releases) 下载对应版本的插件包，按下面的方法加载。
 
 ### 仅在本次 Claude Code 会话使用
 
@@ -149,3 +149,7 @@ python3 -m unittest discover -s tests -t .
 
 - [docs/design.md](docs/design.md)：设计说明，包括所有权、状态模型、派送检查点、控制权、恢复规则和两个适配器。
 - [docs/contract.md](docs/contract.md)：命令、JSON 结构、错误与退出码、事件类型和配置项。
+
+## 许可证
+
+XBridge 采用 [MIT 许可证](LICENSE)，适用于 v0.1.0 和当前源码。分发软件副本或其重要部分时，请一并保留版权和许可声明。

@@ -16,6 +16,7 @@ FILES = (
     "docs/contract.md",
     "docs/design.md",
     "README.md",
+    "LICENSE",
     "src/xbridge/__init__.py",
     "src/xbridge/__main__.py",
     "src/xbridge/cli.py",
