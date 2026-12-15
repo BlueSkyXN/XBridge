@@ -1,0 +1,14 @@
+{
+  "name": "xbridge",
+  "version": "0.1.0",
+  "author": {"name": "XBridge contributors"},
+  "description": "委派和跟踪本机 AGY、Codex 任务，向已有的 Codex 桌面线程排队。",
+  "skills": "./skills",
+  "interface": {
+    "displayName": "XBridge",
+    "shortDescription": "委派、跟踪或接续本机 AGY 和 Codex 任务。",
+    "developerName": "XBridge contributors",
+    "category": "Productivity",
+    "capabilities": ["Skills"]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "xbridge-marketplace",
+  "owner": {
+    "name": "XBridge contributors"
+  },
+  "description": "委派和跟踪本机 AGY、Codex 任务，向已有的 Codex 桌面线程排队。",
+  "plugins": [
+    {
+      "name": "xbridge",
+      "source": "./plugins/xbridge",
+      "description": "委派和跟踪本机 AGY、Codex 任务，向已有的 Codex 桌面线程排队。",
+      "version": "0.1.0",
+      "category": "productivity"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "name": "xbridge",
+  "author": {"name": "XBridge contributors"},
+  "version": "0.1.0",
+  "description": "委派和跟踪本机 AGY、Codex 任务，向已有的 Codex 桌面线程排队。"
+}

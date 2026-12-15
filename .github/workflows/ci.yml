@@ -1,0 +1,30 @@
+name: XBridge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.11"
+      - name: 运行离线测试并比对市场快照
+        run: python3 -m unittest discover -s tests -t . -v
+      - name: 构建和校验插件
+        run: |
+          python3 scripts/build_plugin.py
+          python3 -m zipfile -t dist/xbridge.zip
+          python3 -m zipfile -t dist/xbridge-marketplace.zip
+          sha256sum dist/*.zip

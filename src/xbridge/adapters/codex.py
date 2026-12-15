@@ -1,0 +1,525 @@
+"""Codex App Server 宿主（`codex app-server`，stdio，仅用稳定 API）。
+
+`turn/start` 会提前返回 Turn ID，轮次随后一直运行到 `turn/completed`。对已有
+活动轮次的线程调用 `turn/start`，可能被并入该轮并返回同一个 ID；因此返回已知
+ID 视为需要对账的异常，不当作新的独立轮次。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections import defaultdict
+from typing import TYPE_CHECKING, Any
+
+from .. import __version__
+from ..errors import XBError
+from ..rpc import ConnectionLost, RpcError
+from ..util import dumps, truncate
+from .base import AttemptRuntime, Host, NativeTerminal, PendingRequest
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ..service import SessionRuntime
+
+OPT_OUT = [
+    "item/reasoning/summaryTextDelta",
+    "item/reasoning/summaryPartAdded",
+    "item/reasoning/textDelta",
+]
+TURN_STATUS = {"completed": "completed", "interrupted": "cancelled", "failed": "failed"}
+SANDBOX_TYPES = {"read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}
+TOOL_TYPES = {
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "webSearch",
+    "collabAgentToolCall",
+    "imageGeneration",
+}
+PROGRESS_METHODS = {
+    "turn/started",
+    "item/started",
+    "item/completed",
+    "item/agentMessage/delta",
+    "turn/plan/updated",
+    "turn/diff/updated",
+    "turn/completed",
+}
+
+# method -> (类别, "reject" 时的应答, "cancel" 时的应答)；None 表示改回错误。
+SERVER_REQUESTS: dict[str, tuple[str, Any, Any]] = {
+    "item/commandExecution/requestApproval": ("permission", {"decision": "decline"}, {"decision": "cancel"}),
+    "item/fileChange/requestApproval": ("permission", {"decision": "decline"}, {"decision": "cancel"}),
+    "item/permissions/requestApproval": (
+        "permission",
+        {"permissions": {}, "scope": "turn"},
+        {"permissions": {}, "scope": "turn"},
+    ),
+    "execCommandApproval": ("permission", {"decision": "denied"}, {"decision": "abort"}),
+    "applyPatchApproval": ("permission", {"decision": "denied"}, {"decision": "abort"}),
+    "mcpServer/elicitation/request": ("elicitation", {"action": "decline"}, {"action": "cancel"}),
+    "item/tool/requestUserInput": ("question", None, None),
+}
+NO_ANSWER_ERROR = {"code": -32000, "message": "XBridge has no channel to answer this request"}
+# 访问级别为 full 时对审批请求的放行应答；权限申请按请求原样授予（仅本轮）。表单与问答不在此列。
+ALLOW_ANSWERS: dict[str, Any] = {
+    "item/commandExecution/requestApproval": {"decision": "accept"},
+    "item/fileChange/requestApproval": {"decision": "accept"},
+    "execCommandApproval": {"decision": "approved"},
+    "applyPatchApproval": {"decision": "approved"},
+}
+
+
+def _mcp_result_text(item: dict[str, Any], limit: int) -> str | None:
+    result = item.get("result")
+    if not isinstance(result, dict):
+        return None
+    parts = [c.get("text") for c in result.get("content") or [] if isinstance(c, dict) and isinstance(c.get("text"), str)]
+    return truncate("".join(parts), limit) if parts else None
+
+
+class CodexHost(Host):
+    queue_only = False
+    protocol = "codex"
+    jsonrpc_field = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.known_turns: dict[str, set[str]] = defaultdict(set)
+
+    # -- 握手 -----------------------------------------------------------
+    async def start(self) -> dict[str, Any]:
+        await self.spawn()
+        assert self.conn is not None
+        timeout = float(self.svc.cfg["timeouts"]["initialize_s"])
+        params = {
+            "clientInfo": {"name": "xbridge", "title": "XBridge", "version": __version__},
+            "capabilities": {"experimentalApi": self.queue_only, "optOutNotificationMethods": OPT_OUT},
+        }
+        try:
+            res = await self.conn.request("initialize", params, timeout=timeout)
+            await self.conn.notify("initialized", {})
+        except RpcError as exc:
+            raise XBError(
+                "engine_protocol_error",
+                "App Server 初始化失败。请检查 Codex 版本和登录状态。",
+                stage="open",
+                details={"rpc_code": exc.code, "stderr_bytes": self.conn.stderr_bytes},
+            ) from exc
+        except ConnectionLost as exc:
+            raise XBError(
+                "engine_unavailable",
+                f"app-server exited during initialize ({exc})",
+                stage="open",
+                details={"stderr_bytes": self.conn.stderr_bytes},
+            ) from exc
+        res = res or {}
+        self.handshake = {
+            "protocol": "codex",
+            "userAgent": res.get("userAgent"),
+            "platformOs": res.get("platformOs"),
+            "codexHome": res.get("codexHome"),
+            "experimentalApi": self.queue_only,
+        }
+        return self.handshake
+
+    async def _req(self, method: str, params: dict[str, Any], *, code: str = "engine_protocol_error") -> Any:
+        assert self.conn is not None
+        timeout = float(self.svc.cfg["timeouts"]["open_session_s"])
+        try:
+            return await self.conn.request(method, params, timeout=timeout)
+        except RpcError as exc:
+            raise XBError(code, f"{method} failed: {exc.message}", stage="open", details={"rpc_error": exc.to_dict()}) from exc
+        except ConnectionLost as exc:
+            raise XBError("engine_unavailable", f"app-server exited during {method} ({exc})", stage="open") from exc
+
+    def _thread_params(self, access: str) -> dict[str, Any]:
+        params = dict(self.pcfg.get("thread") or {})
+        sandbox = (self.pcfg.get("sandbox_by_access") or {}).get(access)
+        if sandbox:
+            params["sandbox"] = sandbox
+        return params
+
+    @staticmethod
+    def _thread_info(res: dict[str, Any]) -> dict[str, Any]:
+        sandbox = res.get("sandbox")
+        return {
+            "model": res.get("model"),
+            "cwd": res.get("cwd"),
+            "sandbox": sandbox.get("type") if isinstance(sandbox, dict) else sandbox,
+            "sandbox_network": sandbox.get("networkAccess") if isinstance(sandbox, dict) else None,
+            "approvalPolicy": res.get("approvalPolicy"),
+            "instructionSources": res.get("instructionSources"),
+        }
+
+    # -- 会话（线程） -------------------------------------------------------
+    async def _model_params(self, job: dict) -> tuple[dict, list[str] | None]:
+        params = self._thread_params(job["access"])
+        model = job.get("model")
+        if not model:
+            return params, None
+        models = []
+        seen = set()
+        cursor = None
+        while True:
+            page = await self._req("model/list", {"cursor": cursor, "limit": 100})
+            models.extend(m["model"] for m in page.get("data", []) if isinstance(m.get("model"), str))
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+            if cursor in seen:
+                raise XBError("engine_protocol_error", "model/list repeated its cursor")
+            seen.add(cursor)
+        if model not in models:
+            raise XBError("invalid_argument", f"model {model!r} is not available", details={"models": models})
+        return {**params, "model": model}, models
+
+    async def new_session(self, srt: "SessionRuntime", job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        settings, models = await self._model_params(job)
+        params = {"cwd": job["workspace"], "ephemeral": False, **settings}
+        if job.get("branch") == "fork":
+            parent = self.svc.store.get_job(job["parent_job"])
+            att = self.svc.store.get_attempt(parent["current_attempt"])
+            if not att or not att["native_turn_id"]:
+                raise XBError("binding_mismatch", "the source turn has no recorded native ID")
+            params.update(threadId=att["native_session_id"], lastTurnId=att["native_turn_id"], excludeTurns=True)
+            res = await self._req("thread/fork", params) or {}
+        else:
+            res = await self._req("thread/start", params) or {}
+        thread = res.get("thread") if isinstance(res.get("thread"), dict) else {}
+        tid = thread.get("id")
+        if not isinstance(tid, str) or not tid:
+            raise XBError("engine_protocol_error", "thread/start returned no thread id", stage="open")
+        if "threadId" in params and (tid == params["threadId"] or thread.get("forkedFromId") not in (None, params["threadId"])):
+            raise XBError("binding_mismatch", "fork returned an unexpected source or destination")
+        if res.get("cwd") and os.path.realpath(res["cwd"]) != job["workspace"]:
+            raise XBError("binding_mismatch", "the new thread belongs to a different workspace")
+        return tid, {**self._thread_info(res), "models": models}
+
+    async def resume_session(
+        self, srt: "SessionRuntime", job: dict[str, Any], native_id: str
+    ) -> tuple[str, dict[str, Any]]:
+        settings, models = await self._model_params(job)
+        self.register(native_id, srt)
+        params = {"threadId": native_id, "cwd": job["workspace"], "excludeTurns": True, **settings}
+        try:
+            res = await self._req("thread/resume", params, code="resume_failed") or {}
+        except XBError as exc:
+            self.unregister(native_id)
+            if "active writer" in exc.message:
+                # 同一线程正被另一个 Codex 客户端（常见是桌面应用）以写方式打开；XBridge 不抢写权，也不新建线程。
+                exc.details["reason"] = "held_by_other_client"
+                exc.next_step = (
+                    "the thread is open for writing in another Codex client (for example the ChatGPT/Codex desktop app); "
+                    "close it there, then submit again with a new request id"
+                )
+            raise
+        info = {**self._thread_info(res), "models": models}
+        if (res.get("thread") or {}).get("id") != native_id:
+            self.unregister(native_id)
+            raise XBError("binding_mismatch", "Codex resumed a different thread")
+        cwd = info.get("cwd")
+        if isinstance(cwd, str) and os.path.realpath(cwd) != job["workspace"]:
+            self.unregister(native_id)
+            raise XBError(
+                "binding_mismatch",
+                "the resumed thread reports a different workspace",
+                stage="open",
+                details={"expected": job["workspace"], "native_cwd": cwd},
+            )
+        return "resume", info
+
+    def configure_check(self, info: dict[str, Any], access: str) -> None:
+        """引擎回报的 sandbox 或审批策略与请求不一致时，拒绝派送任务。"""
+        wanted = self._thread_params(access)
+        problems = {}
+        if wanted.get("sandbox"):
+            want = SANDBOX_TYPES.get(wanted["sandbox"], wanted["sandbox"])
+            if info.get("sandbox") != want:
+                problems["sandbox"] = {"requested": want, "reported": info.get("sandbox")}
+        if isinstance(wanted.get("approvalPolicy"), str) and info.get("approvalPolicy") != wanted["approvalPolicy"]:
+            problems["approvalPolicy"] = {"requested": wanted["approvalPolicy"], "reported": info.get("approvalPolicy")}
+        if problems:
+            raise XBError(
+                "isolation_unverified",
+                "the engine reported a configuration different from the requested boundary",
+                stage="open",
+                details=problems,
+            )
+
+    async def release_session(self, native_id: str) -> str:
+        outcome = "detached"
+        if self.alive and self.conn is not None:
+            try:
+                res = await self.conn.request(
+                    "thread/unsubscribe", {"threadId": native_id}, timeout=float(self.svc.cfg["timeouts"]["close_s"])
+                )
+                outcome = (res or {}).get("status") or "unsubscribed"
+            except RpcError:
+                outcome = "unsubscribe_error"
+            except ConnectionLost:
+                outcome = "connection_lost"
+        self.unregister(native_id)
+        return outcome
+
+    # -- 轮次 -----------------------------------------------------------
+    async def send_prompt(self, art: AttemptRuntime, text: str, before_write) -> None:
+        assert self.conn is not None
+        params = {
+            "threadId": art.native_session_id,
+            "clientUserMessageId": art.client_message_id,
+            "input": [{"type": "text", "text": text, "text_elements": []}],
+        }
+        _, fut = await self.conn.send_request("turn/start", params, before_write=before_write)
+        asyncio.get_running_loop().create_task(self._await_start(art, fut))
+
+    async def _await_start(self, art: AttemptRuntime, fut) -> None:
+        try:
+            res = await asyncio.wait_for(fut, float(self.svc.cfg["timeouts"]["open_session_s"]))
+        except TimeoutError:
+            if not art.done.done():
+                art.done.set_result(("lost", {"reason": "turn_start_timeout"}))
+            return
+        except ConnectionLost:
+            return
+        except RpcError as exc:
+            self.svc.attempt_rejected(art, exc.to_dict())
+            return
+        turn = (res or {}).get("turn") if isinstance(res, dict) else None
+        turn_id = turn.get("id") if isinstance(turn, dict) else None
+        if not isinstance(turn_id, str) or not turn_id:
+            self.svc.attempt_anomaly(art, "turn_id_missing", {})
+            return
+        thread = art.native_session_id
+        if turn_id in self.known_turns[thread]:
+            self.svc.attempt_anomaly(art, "native_turn_reused", {"turn_id": turn_id})
+            return
+        if art.observed_turn_id and art.observed_turn_id != turn_id:
+            self.svc.attempt_anomaly(
+                art, "turn_id_mismatch", {"turn_id": turn_id, "observed_turn_id": art.observed_turn_id}
+            )
+            return
+        art.native_turn_id = turn_id
+        self.svc.attempt_acked(art, turn_id=turn_id)
+        srt = self.sessions.get(thread)
+        if srt and srt.active is art:
+            for method, params in art.pending_turn_events:
+                self.handle_session_message(srt, method, params)
+            art.pending_turn_events.clear()
+        if art.cancel_deferred and not art.done.done():
+            self.svc.deferred_cancel(art)
+
+    async def cancel(self, art: AttemptRuntime) -> bool:
+        for p in list(art.pending.values()):
+            await self.svc.resolve_pending(art, p, "cancel", by="cancel")
+        turn_id = art.native_turn_id or art.observed_turn_id
+        if not turn_id:
+            art.cancel_deferred = True
+            return False
+        assert self.conn is not None
+        await self.conn.request(
+            "turn/interrupt",
+            {"threadId": art.native_session_id, "turnId": turn_id},
+            timeout=float(self.svc.cfg["timeouts"]["cancel_confirm_s"]),
+        )
+        return True
+
+    async def reconcile(self, art: AttemptRuntime) -> dict[str, Any] | None:
+        """从线程历史读回已结束的轮次（不调用模型）。"""
+        if self.conn is None or not self.alive or not art.native_turn_id:
+            return None
+        try:
+            res = await self.conn.request(
+                "thread/read",
+                {"threadId": art.native_session_id, "includeTurns": True},
+                timeout=float(self.svc.cfg["timeouts"]["open_session_s"]),
+            )
+        except (RpcError, ConnectionLost):
+            return None
+        thread = (res or {}).get("thread") if isinstance(res, dict) else None
+        for turn in (thread or {}).get("turns") or []:
+            if isinstance(turn, dict) and turn.get("id") == art.native_turn_id:
+                items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
+                texts = [i.get("text") for i in items if i.get("type") == "agentMessage" and isinstance(i.get("text"), str)]
+                return {"status": turn.get("status"), "items": len(items), "text": texts[-1] if texts else None}
+        return None
+
+    # -- 入站消息 ---------------------------------------------------------
+    def on_notification(self, method: str, params: dict[str, Any]) -> None:
+        thread = params.get("threadId")
+        if thread is None and isinstance(params.get("thread"), dict):
+            thread = params["thread"].get("id")
+        if not isinstance(thread, str):
+            return
+        srt = self.route(thread, method, params)
+        if srt is not None:
+            self.handle_session_message(srt, method, params)
+
+    def handle_session_message(self, srt: "SessionRuntime", method: str, params: dict[str, Any]) -> None:
+        turn = params.get("turn") if isinstance(params.get("turn"), dict) else None
+        turn_id = params.get("turnId") or (turn.get("id") if turn else None)
+        thread = srt.native_session_id or params.get("threadId")
+        art = srt.active
+        if isinstance(turn_id, str):
+            if method == "turn/started" and (
+                not art or not art.intent or art.done.done() or (art.native_turn_id and turn_id != art.native_turn_id)
+            ):
+                srt.foreign_turns.add(turn_id)
+            if method == "turn/completed" and turn_id in srt.foreign_turns:
+                srt.foreign_turns.discard(turn_id)
+                self.known_turns[thread].add(turn_id)
+                srt.wake.set()
+                return
+        if art is None or art.finalized or art.host is not self or art.done.done():
+            if method in PROGRESS_METHODS and turn_id:
+                previous = self.svc.store.get_job(srt.last_job_id) if srt.last_job_id else None
+                attempt = self.svc.store.get_attempt(previous["current_attempt"]) if previous else None
+                # 异常回执后，原生端可能继续输出被复用的旧轮次。只有真正结算过的轮次才有迟到事件。
+                if (attempt and attempt["native_turn_id"] == turn_id
+                        and attempt["outcome"] in ("completed", "failed", "cancelled", "stopped")):
+                    self.svc.late_activity(srt, method, {"turn_id": turn_id})
+            return
+        if isinstance(turn_id, str):
+            expected = art.native_turn_id or art.observed_turn_id
+            if expected is None:
+                # 桌面或原生队列也会发事件。先等 turn/start 回执，不能把首个事件认作自己的轮次。
+                if art.intent and len(art.pending_turn_events) < 256:
+                    art.pending_turn_events.append((method, params))
+                elif art.intent and not art.done.done():
+                    self.svc.attempt_anomaly(art, "unbound_turn_events", {})
+                return
+            elif expected != turn_id:
+                self.svc.attempt_event(art, "native.foreign_turn", {"method": method, "turn_id": turn_id})
+                return
+        limit = int(self.svc.cfg["limits"]["tool_content_chars"])
+        if method == "turn/started":
+            self.svc.attempt_event(art, "native.turn_started", {"turn_id": turn_id}, progress=True)
+        elif method == "item/agentMessage/delta":
+            item_id = str(params.get("itemId"))
+            delta = params.get("delta") if isinstance(params.get("delta"), str) else ""
+            art.messages[item_id] = art.messages.get(item_id, "") + delta
+            self.svc.attempt_event(art, "message.delta", {"item_id": item_id, "text": delta}, progress=True)
+        elif method in ("item/started", "item/completed"):
+            item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if item.get("type") == "userMessage" and item.get("clientId") == art.client_message_id:
+                art.observed_turn_id = turn_id
+            summary = self._item_summary(item, limit, completed=method == "item/completed")
+            itype = item.get("type")
+            if itype == "agentMessage" and method == "item/completed" and isinstance(item.get("text"), str):
+                art.messages[str(item.get("id"))] = item["text"]
+            if itype in TOOL_TYPES:
+                tool = art.tools.setdefault(str(item.get("id")), {"id": item.get("id"), "kind": itype})
+                tool["title"] = summary.get("command") or summary.get("tool") or summary.get("query") or itype
+                default = "completed" if method == "item/completed" else "inProgress"
+                tool["status"] = item.get("status") or default
+                if summary.get("content") is not None:
+                    tool["content"] = summary["content"]
+            kind = "item.started" if method == "item/started" else "item.completed"
+            self.svc.attempt_event(art, kind, summary, progress=True)
+            if itype in TOOL_TYPES:
+                self.svc.tools_changed(art)
+        elif method == "turn/plan/updated":
+            self.svc.attempt_event(art, "plan", {"entries": len(params.get("plan") or [])}, progress=True)
+        elif method == "error":
+            err = params.get("error") if isinstance(params.get("error"), dict) else {}
+            self.svc.attempt_event(
+                art, "native.error", {"message": err.get("message"), "will_retry": params.get("willRetry")}
+            )
+        elif method == "serverRequest/resolved":
+            key = f"{self.connection_id}:{dumps(params.get('requestId'))}"
+            self.svc.pending_resolved_by_native(art, key)
+        elif method == "turn/completed" and turn is not None:
+            if not turn_id or not thread:
+                return
+            self.known_turns[thread].add(turn_id)
+            status = TURN_STATUS.get(str(turn.get("status")), "stopped")
+            items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
+            for i in items:
+                if i.get("type") == "agentMessage" and isinstance(i.get("text"), str):
+                    art.messages[str(i.get("id"))] = i["text"]
+            err = turn.get("error") if isinstance(turn.get("error"), dict) else None
+            self.svc.attempt_terminal(
+                art,
+                NativeTerminal(
+                    status=status,
+                    stop_reason=str(turn.get("status")),
+                    error={"message": err.get("message")} if err else None,
+                    items=items,
+                ),
+            )
+        elif method == "thread/status/changed":
+            status = params.get("status") if isinstance(params.get("status"), dict) else {}
+            self.svc.attempt_event(art, "native.status", {"status": status.get("type"), "flags": status.get("activeFlags")})
+
+    @staticmethod
+    def _item_summary(item: dict[str, Any], limit: int, *, completed: bool) -> dict[str, Any]:
+        itype = item.get("type")
+        out: dict[str, Any] = {"id": item.get("id"), "type": itype}
+        if itype == "agentMessage" and completed:
+            out["text"] = item.get("text")
+        elif itype == "commandExecution":
+            out.update(command=truncate(item.get("command"), 300), status=item.get("status"), exit_code=item.get("exitCode"))
+        elif itype == "fileChange":
+            changes = item.get("changes") or []
+            out.update(status=item.get("status"), paths=[c.get("path") for c in changes if isinstance(c, dict)][:50])
+        elif itype in ("mcpToolCall", "dynamicToolCall"):
+            out.update(server=item.get("server"), tool=item.get("tool"), status=item.get("status"))
+            content = _mcp_result_text(item, limit)
+            if content is not None:
+                out["content"] = content
+        elif itype == "webSearch":
+            out["query"] = truncate(item.get("query"), 300)
+        elif itype == "plan":
+            out["text"] = truncate(item.get("text"), limit)
+        return out
+
+    def on_request(self, rpc_id: Any, method: str, params: dict[str, Any]) -> None:
+        spec = SERVER_REQUESTS.get(method)
+        thread = params.get("threadId") or params.get("conversationId")
+        srt = self.sessions.get(thread) if isinstance(thread, str) else None
+        if spec is None:
+            self.respond_soon(rpc_id, error={"code": -32601, "message": f"XBridge does not provide {method}"})
+            self.svc.unsupported_request(srt, method)
+            return
+        kind, on_reject, on_cancel = spec
+
+        def build(decision: str) -> tuple[str, Any] | None:
+            if decision == "cancel":
+                return ("result", on_cancel) if on_cancel is not None else ("error", NO_ANSWER_ERROR)
+            if decision == "reject" and kind != "question" and on_reject is not None:
+                return "result", on_reject
+            if decision == "allow" and kind == "permission":
+                if method == "item/permissions/requestApproval":
+                    return "result", {"permissions": params.get("permissions") or {}, "scope": "turn"}
+                if method in ALLOW_ANSWERS:
+                    return "result", ALLOW_ANSWERS[method]
+            return None
+
+        summary: dict[str, Any] = {"method": method, "item_id": params.get("itemId"), "turn_id": params.get("turnId")}
+        if method == "item/commandExecution/requestApproval":
+            summary["command"] = truncate(params.get("command"), 300)
+            summary["reason"] = truncate(params.get("reason"), 300)
+        elif method == "item/fileChange/requestApproval":
+            summary["reason"] = truncate(params.get("reason"), 300)
+        elif method == "item/tool/requestUserInput":
+            summary["questions"] = len(params.get("questions") or [])
+        pending = PendingRequest(
+            key=f"{self.connection_id}:{dumps(rpc_id)}",
+            rpc_id=rpc_id,
+            method=method,
+            kind=kind,
+            summary=summary,
+            build=build,
+        )
+        art = srt.active if srt is not None else None
+        target = params.get("turnId")
+        if (art is None or art.finalized or art.done.done() or art.host is not self
+                or (target and target != art.native_turn_id)):
+            kind_, payload = build("cancel") or ("error", NO_ANSWER_ERROR)
+            if kind_ == "error":
+                self.respond_soon(rpc_id, error=payload)
+            else:
+                self.respond_soon(rpc_id, result=payload)
+            return
+        self.svc.native_request(art, pending)

@@ -1,0 +1,20 @@
+{
+  "name": "xbridge-marketplace",
+  "interface": {
+    "displayName": "XBridge"
+  },
+  "plugins": [
+    {
+      "name": "xbridge",
+      "source": {
+        "source": "local",
+        "path": "./plugins/xbridge"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
