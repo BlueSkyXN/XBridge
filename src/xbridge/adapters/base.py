@@ -92,6 +92,7 @@ class AttemptRuntime:
     native_turn_id: str | None = None
     observed_turn_id: str | None = None
     client_message_id: str | None = None
+    user_input_key: tuple[str | None, str | None] | None = None
     queued_submission_id: str | None = None
     prompt_count: int = 0
     prompt_results: dict[int, NativeTerminal] = field(default_factory=dict)

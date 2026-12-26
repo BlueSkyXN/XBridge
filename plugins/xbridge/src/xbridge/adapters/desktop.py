@@ -236,8 +236,7 @@ class DesktopHost(CodexHost):
             str(index): item for index, item in enumerate(items[items.index(message) + 1 :])
             if item.get("type") == "agentMessage"
         }
-        if sum(i.get("type") == "userMessage" for i in items) > 1:
-            art.gaps.append("shared_turn")
+        self._record_inputs(art, items)
         art.from_history = True
         self.svc.attempt_terminal(
             art,

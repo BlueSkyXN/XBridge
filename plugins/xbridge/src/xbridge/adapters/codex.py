@@ -72,6 +72,38 @@ ALLOW_ANSWERS: dict[str, Any] = {
 }
 
 
+def _delivered_prompt(item: dict) -> bool:
+    """XBridge 只发 userMessage。原生委派和定时输入也会以工具输出的形式进入同一轮。"""
+    if item.get("type") != "functionCallOutput":
+        return False
+    kind = item.get("kind")
+    if kind is not None:
+        # isSteer 只描述投递时机，显式 toolResult 即使同名也仍是普通回执。
+        return kind in ("delegation", "automation")
+    output = item.get("output")
+    text = output.strip() if isinstance(output, str) else ""
+    if not text:
+        return False
+
+    def envelope(name: str, *fields: str) -> bool:
+        return text.startswith(f"<{name}>") and text.endswith(f"</{name}>") and all(
+            f"</{field}>" in text.partition(f"<{field}>")[2] for field in fields
+        )
+
+    # 旧版没有 kind，需同时识别来源和输入格式，不能只凭工具名或正文中的关键词。
+    namespace, name = item.get("namespace"), item.get("name")
+    if (namespace, name) == ("agent", "automation_run"):
+        return True
+    if (namespace, name) == ("codex_app", "automation_update"):
+        return (text.startswith("Automation: ") and "\nAutomation ID: " in text) or envelope(
+            "heartbeat", "current_time_iso", "instructions"
+        )
+    return (
+        (namespace in ("codex_app", "codex_tui") and name in ("create_thread", "send_message_to_thread"))
+        or (namespace, name) in (("codex_app", "handoff_thread"), ("cloud_threads", "send_message"))
+    ) and envelope("codex_delegation", "source_thread_id", "input")
+
+
 def select_answer(items: Iterable[dict]) -> tuple[str | None, str | None]:
     """仅未标注阶段的旧消息可按末条回复兼容。显式阶段以最终答复为准。"""
     final = legacy = partial = None
@@ -362,6 +394,7 @@ class CodexHost(Host):
             # turn/start 确实返回了轮次，但并入旧轮后无法判定本次输入的独立结果。
             self.svc.attempt_anomaly(art, "native_turn_reused", {"turn_id": turn_id})
             return
+        self._record_inputs(art, turn.get("items") or [])
         srt = self.sessions.get(thread)
         if srt and srt.active is art:
             for method, params, request_id in art.pending_turn_events:
@@ -388,6 +421,35 @@ class CodexHost(Host):
         )
         return True
 
+    def _record_inputs(self, art: AttemptRuntime, items: Iterable[dict]) -> None:
+        """只检查已绑定的轮次，保留缺口，不保存其他输入的正文。"""
+        if "shared_turn" in art.gaps:
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "userMessage":
+                client_id, item_id = item.get("clientId"), item.get("id")
+                if client_id and client_id != art.client_message_id:
+                    # 本任务的 --steer 有独立的消息 ID，回执前和重启后也可按已记录的意图核对。
+                    if any(
+                        e["data"].get("action") == "steer" and e["data"].get("client_message_id") == client_id
+                        for e in self.svc.store.find_events(art.job_id, "control.intent")
+                    ):
+                        continue
+                else:
+                    # 旧消息可缺 clientId。同一输入可能在开始、结束通知和历史中重复出现。
+                    if art.user_input_key is None:
+                        art.user_input_key = (client_id, item_id)
+                        continue
+                    first_client, first_item = art.user_input_key
+                    if (client_id and client_id == first_client) or (item_id and item_id == first_item):
+                        continue
+            elif not _delivered_prompt(item):
+                continue
+            art.gaps.append("shared_turn")
+            return
+
     async def reconcile(self, art: AttemptRuntime) -> dict[str, Any] | None:
         """从线程历史读回已结束的轮次（不调用模型）。"""
         if self.conn is None or not self.alive or not art.native_turn_id:
@@ -404,6 +466,7 @@ class CodexHost(Host):
         for turn in (thread or {}).get("turns") or []:
             if isinstance(turn, dict) and turn.get("id") == art.native_turn_id:
                 items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
+                self._record_inputs(art, items)
                 text, gap = select_answer(items)
                 return {"status": turn.get("status"), "items": len(items), "text": text, "gap": gap}
         return None
@@ -460,6 +523,8 @@ class CodexHost(Host):
                 return
         limit = int(self.svc.cfg["limits"]["tool_content_chars"])
         if method == "turn/started":
+            if turn_id and turn:
+                self._record_inputs(art, turn.get("items") or [])
             self.svc.attempt_event(art, "native.turn_started", {"turn_id": turn_id}, progress=True)
         elif method == "item/agentMessage/delta":
             item_id = str(params.get("itemId"))
@@ -470,6 +535,8 @@ class CodexHost(Host):
             self.svc.attempt_event(art, "message.delta", {"item_id": item_id, "text": delta}, progress=True)
         elif method in ("item/started", "item/completed"):
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
+            if turn_id:
+                self._record_inputs(art, (item,))
             if item.get("type") == "userMessage" and item.get("clientId") == art.client_message_id:
                 art.observed_turn_id = turn_id
             summary = self._item_summary(item, limit, completed=method == "item/completed")
@@ -510,6 +577,7 @@ class CodexHost(Host):
             self.known_turns[thread].add(turn_id)
             status = TURN_STATUS.get(str(turn.get("status")), "stopped")
             items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
+            self._record_inputs(art, items)
             for i in items:
                 if i.get("type") == "agentMessage":
                     self._record_message(art, i, completed=True)

@@ -1838,7 +1838,8 @@ class Service(JobControls):
             return
         if kind == "terminal":
             term: NativeTerminal = payload
-            gaps: list[str] = list(art.gaps)
+            # Codex 回读历史时可能才发现本轮还有其他输入。
+            gaps = art.gaps
             if art.open_tools():
                 try:
                     await asyncio.wait_for(art.tools_settled.wait(), float(self.cfg["timeouts"]["settle_s"]))

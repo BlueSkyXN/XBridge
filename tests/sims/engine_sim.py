@@ -235,6 +235,12 @@ class Sim:
                 emit.say(str(step["say_var"]).format(**turn.vars))
             elif "think" in step:
                 emit.think(str(step["think"]))
+            elif "native_item" in step and isinstance(emit, CodexEmitter):
+                emit._flush_message()
+                item = {"id": turn.next_id("item"), **step["native_item"]}
+                turn.items.append(item)
+                if not turn.flags.get("hidden") and not step.get("terminal_only"):
+                    self.notify("item/completed", {**emit._base(), "item": item})
             elif "burst" in step:
                 spec = step["burst"]
                 for i in range(int(spec.get("count", 100))):
@@ -486,6 +492,9 @@ class Sim:
             if not turn or p["expectedTurnId"] != turn.turn_id:
                 raise SimError(-32600, "turn changed")
             self.log("business", method, tid, p["input"][0]["text"], turn_id=turn.turn_id)
+            item = {"type": "userMessage", "id": turn.next_id("user"), "clientId": p["clientUserMessageId"], "content": p["input"]}
+            turn.items.append(item)
+            self.notify("item/completed", {"threadId": tid, "turnId": turn.turn_id, "item": item})
             self.respond(rid, {"turnId": turn.turn_id})
             return
         if method == "thread/start":

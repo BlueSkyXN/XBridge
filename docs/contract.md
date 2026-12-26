@@ -189,6 +189,8 @@ xbridge result JOB_ID [--attempt A] [--json]
 
 `text`：ACP 拼接本轮可见消息，保留有效正文的原始空格和换行。拼接后只有空白字符时，正文为 `null`，正常结束时记录 `empty_reply`。Codex 优先取最后一条 `final_answer`，忽略 `commentary`。只有阶段性答案或未完成的文本流时保留文字并标为 `partial`，缺少阶段字段的旧回复仍可使用。实时、历史补录和桌面执行采用相同规则。
 
+Codex 同一轮若还收到其他用户消息、跨线程委派或自动化任务，`gaps` 会包含 `shared_turn`。此时即使任务已 `completed`，有正文的结果也只标为 `partial`，`--handoff` 返回 `wrong_target`。请先核对原生轮次。本任务通过 `--steer` 发出的插话和普通工具回执不触发此限制。
+
 `result` 读取已经保存的判定。升级不会重新结算旧结果，`--handoff` 仍按库中保存的结果和完整性判断。使用旧任务前请核对正文，详见[升级说明](../README.md#从旧版升级)。
 
 AGY 1.6.4 在无法选定模型时可能只返回一条执行器初始化失败的警告，仍以 `end_turn` 结束。对仅含这条已知诊断且没有工具调用和用量的单次请求，XBridge 保留原始事件和 `stop_reason`，标记为 `failed`、`engine_unavailable` 和 `missing`，不把警告作为答案交接。

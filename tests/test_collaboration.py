@@ -10,6 +10,13 @@ from typing import ClassVar
 from tests.harness import XBTestCase
 
 
+DELEGATION = {
+    "type": "functionCallOutput", "namespace": "codex_app", "name": "send_message_to_thread",
+    "output": "<codex_delegation><source_thread_id>fixture</source_thread_id><input>check B</input></codex_delegation>",
+}
+AUTOMATION = {"type": "functionCallOutput", "namespace": "agent", "name": "automation_run", "output": "check C"}
+
+
 class DesktopQueue(XBTestCase):
     config: ClassVar[dict] = {"timeouts": {"queue_poll_s": 0.08, "queue_missing_s": 0.65, "control_s": 0.3}}
 
@@ -337,8 +344,86 @@ class DesktopQueue(XBTestCase):
         self.assertEqual(self.x.result(j)["completeness"], "partial")
         self.assertError(self.x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
 
+    def test_shared_turn_blocks_handoff_but_tool_receipts_do_not(self):
+        scheduled = {**AUTOMATION, "namespace": "codex_app", "name": "automation_update"}
+        cases = [
+            ({"type": "userMessage", "clientId": "other", "content": []}, True),
+            ({**DELEGATION, "kind": "delegation", "isSteer": True}, True),
+            (DELEGATION, True),
+            ({**AUTOMATION, "kind": "automation", "isSteer": True}, True),
+            ({**AUTOMATION, "kind": None}, True),
+            ({**scheduled, "output": "Automation: check\nAutomation ID: fixture"}, True),
+            ({**scheduled, "output": "<heartbeat><current_time_iso>now</current_time_iso><instructions>check</instructions></heartbeat>"}, True),
+            ({**scheduled, "output": "updated"}, False),
+            ({**DELEGATION, "kind": "toolResult", "isSteer": True}, False),
+            ({**DELEGATION, "output": "delivered"}, False),
+            ({**DELEGATION, "namespace": "example"}, False),
+        ]
+        for index, (item, shared) in enumerate(cases):
+            with self.subTest(index=index):
+                j = self.submit(rid=f"queue-{index}")
+                mid = self.pending(j)["client_message_id"]
+                turn = self.turn(mid, f"mine-{index}")
+                # 既可能是别的输入插话，也可能是本任务并入已有轮次。
+                turn["items"].insert(index % 2, item)
+                self.save({**self.load(), "queue": [], "turns": [turn]})
+                self.x.wait_state(j, {"completed"})
+                result = self.x.result(j)
+                self.assertEqual(result["text"], "answer")
+                self.assertEqual(result["gaps"], ["shared_turn"] if shared else [])
+                self.assertEqual(result["completeness"], "partial" if shared else "complete")
+                handoff = self.x.submit("agy", "review", extra=("--handoff", j), expect_ok=not shared)
+                if shared:
+                    self.assertError(handoff, "wrong_target")
+                else:
+                    self.x.wait_state(handoff.data["job_id"], {"completed"})
+        self.assertEqual(len(self.x.business("agy")), sum(not shared for _, shared in cases))
+
 
 class DirectControls(XBTestCase):
+    def test_foreign_input_in_live_events_terminal_items_or_readback(self):
+        x = self.x
+        for flags, step in [
+            ({"empty_items": True}, {"native_item": {**DELEGATION, "kind": "delegation", "isSteer": True}}),
+            ({}, {"native_item": DELEGATION, "terminal_only": True}),
+            ({"hidden": True}, {"native_item": {**AUTOMATION, "namespace": "other", "kind": "automation"}}),
+            ({}, {"native_item": {"type": "userMessage", "clientId": "other", "content": []}}),
+            ({}, {"native_item": {"type": "userMessage", "content": []}}),
+        ]:
+            with self.subTest(flags=flags, step=step):
+                j = x.job("codex", x.script(flags, step, {"say": "mixed", "phase": "final_answer"}))
+                x.wait_state(j, {"completed"})
+                result = x.result(j)
+                self.assertEqual(result["text"], "mixed")
+                self.assertEqual(result["evidence"]["source"], "reconcile" if flags.get("hidden") else "live")
+                self.assertEqual(result["completeness"], "partial")
+                self.assertEqual(result["gaps"], ["shared_turn"])
+                self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(x.business("agy"), [])
+
+    def test_reconcile_distinguishes_own_steer_from_incoming_delegation(self):
+        x = self.x
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                x.stop_service()
+                x.start_service("crash_before_terminal_commit")
+                gate = x.gate(f"steer-{shared}")
+                item = DELEGATION if shared else {**DELEGATION, "kind": "toolResult"}
+                j = x.job("codex", x.script({"wait_gate": str(gate)}, {"native_item": item}, {"say": "done"}))
+                x.wait_state(j, {"running"})
+                ctl = x.cli("submit", "codex", "--steer", j, "--prompt", "clarify", "--json")
+                self.assertEqual(ctl.data["effect"], "steered")
+                x.release(gate, "ok")
+                self.assertEqual(x.service.wait(8), 86)
+                x.start_service()
+                self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                x.wait_state(j, {"completed"})
+                result = x.result(j)
+                self.assertEqual(result["gaps"], ["shared_turn"] if shared else [])
+                self.assertEqual(result["completeness"], "partial" if shared else "complete")
+                self.assertEqual(result["steer_writes"], 1)
+        self.assertEqual([row["method"] for row in x.business("codex")], ["turn/start", "turn/steer"] * 2)
+
     def test_control_replay_and_targeted_steering(self):
         x = self.x
         gate = x.gate("work")
@@ -354,6 +439,7 @@ class DirectControls(XBTestCase):
         x.release(gate, "OK")
         self.assertEqual(x.wait_state(j, {"completed"})["native_turn_id"], st["native_turn_id"])
         self.assertEqual(x.result(j)["steer_writes"], 1)
+        self.assertEqual(x.result(j)["completeness"], "complete")
         self.assertEqual([v["method"] for v in x.business("codex")], ["turn/start", "turn/steer"])
         self.assertError(x.cli("submit", "codex", "--steer", j, "--prompt", "late", "--json"), "wrong_target")
 
