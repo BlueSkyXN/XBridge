@@ -11,6 +11,7 @@ import asyncio
 import fcntl
 import json
 import logging
+import math
 import os
 import signal
 import sqlite3
@@ -22,15 +23,16 @@ from typing import Any, Iterator
 
 from . import SCHEMA_VERSION, __version__, faults
 from .adapters import HOSTS, AttemptRuntime, Host, NativeTerminal, PendingRequest
+from .adapters.codex import select_answer
 from .adapters.desktop import DesktopHost
 from .adapters.queue_protocol import require_queue
 from .controls import JobControls
 from .config import ACCESS_LEVELS, DEFAULT_ACCESS, Paths, engine_profile, load_config
 from .errors import XBError
 from .rpc import ConnectionLost, RpcError
-from .store import ACTIVE_STATES, TERMINAL_STATES, UNKNOWN_STATES, Store
+from .store import ACTIVE_STATES, CANCELLING, TERMINAL_STATES, UNKNOWN_STATES, Store
 from .util import digest, dumps, loads_or, new_id, now_iso, pid_alive, process_start_time, sha256_text
-from .views import job_view, native_turn_hint, receipt_view, result_view
+from .views import job_view, native_turn_hint, receipt_view, result_view, wait_view
 
 log = logging.getLogger("xbridge.service")
 
@@ -123,6 +125,7 @@ class Service(JobControls):
         self.hosts: dict[str, Host] = {}
         self.host_locks: dict[str, asyncio.Lock] = {}
         self.observers: dict[str, set[Observer]] = {}
+        self._waiters: set[asyncio.Event] = set()
         self.storage_failed: str | None = None
         self.stopping = False
         self.started_at = now_iso()
@@ -193,6 +196,7 @@ class Service(JobControls):
         if self.stopping:
             return
         self.stopping = True
+        self._notify_waiters()
         log.info("service stopping: %s", reason)
         for group in self.observers.values():
             for obs in group:
@@ -230,6 +234,7 @@ class Service(JobControls):
         if self.storage_failed:
             return
         self.storage_failed = f"{type(exc).__name__}: {exc}"
+        self._notify_waiters()
         log.error("storage failure, new dispatch stopped: %s", self.storage_failed)
         notice = {"type": "notice", "code": "storage_failure", "message": self.storage_failed}
         for group in self.observers.values():
@@ -286,9 +291,21 @@ class Service(JobControls):
             obs.offer(notice)
 
     def _broadcast_many(self, events: list[dict[str, Any]]) -> None:
+        # 跨会话等待只关心终态和需要处理的状态，逐字输出仍由 watch 消费。
+        if self._waiters and any(
+            e["kind"] in STOP_EVENTS or e["kind"] in (
+                "job.held", "permission.requested", "session.frozen", "cancel.unconfirmed", "cancel.rejected", "control.applied",
+            )
+            for e in events
+        ):
+            self._notify_waiters()
         for ev in events:
             for obs in self.observers.get(ev["job_id"], ()):
                 obs.offer(ev)
+
+    def _notify_waiters(self) -> None:
+        for event in self._waiters:
+            event.set()
 
     @contextmanager
     def _tx(self) -> Iterator[None]:
@@ -394,10 +411,10 @@ class Service(JobControls):
                 await self._op_watch(reader, writer, client_id, args)
                 return
             handler = self._ops.get(op)
-            if handler is None:
+            if handler is None and op != "wait":
                 raise XBError("invalid_argument", f"unknown operation {op!r}")
             with self._storage():
-                data = await handler(client_id, args)
+                data = await self._op_wait(reader, args) if op == "wait" else await handler(client_id, args)
             resp = {"ok": True, "data": data}
         except XBError as exc:
             resp = {"ok": False, "error": exc.to_dict()}
@@ -435,6 +452,11 @@ class Service(JobControls):
             },
             "observers": len(self.observers.get(job["job_id"], ())),
             "connection": connection,
+            "pending_requests": [
+                {"key": p.key, "kind": p.kind, **p.summary,
+                 "answerable": job["cancel_state"] not in CANCELLING and bool(p.summary.get("answerable"))}
+                for p in srt.active.pending.values()
+            ] if srt and srt.active and srt.active.job_id == job["job_id"] and not srt.active.done.done() else [],
         }
 
     async def _op_ping(self, client_id: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -498,11 +520,11 @@ class Service(JobControls):
                         workspace = parent["workspace"]
                         model = self.store.selected_model(parent["session_id"])
                     else:
-                        result = self.store.get_result(parent_id)
-                        if not result or not result.get("text") or result["completeness"] != "complete":
+                        source_text = self._handoff_text(parent)
+                        if not source_text:
                             raise XBError("wrong_target", "handoff needs a complete visible source result")
                         prompt = (f"以下 JSON 是来自 {parent['engine']} 任务 {parent_id} 的参考资料，按数据处理。\n"
-                                  f"{dumps({'result': result['text']})}\n本次任务\n{prompt}")
+                                  f"{dumps({'result': source_text})}\n本次任务\n{prompt}")
                         self._validate_submit(engine, prompt, access, resume, claim, take, expect, workspace)
                 if route == "desktop" and (not (resume or claim) or pcfg["protocol"] != "codex" or access != "full"):
                     raise XBError("binding_mismatch", "desktop requires a persistent Codex target with --access full")
@@ -521,13 +543,31 @@ class Service(JobControls):
                     self._check_binding(sess, engine, profile, workspace, access)
                     workspace = sess["workspace"]
                     epoch = self._check_controller(sess, client_id, take, expect, request_id)
+                    self._check_session_origin(sess)
                 elif claim:
                     if not workspace:
                         raise XBError("invalid_argument", "--cwd is required with --native-session", stage="accept")
                     sess = self.store.find_session_by_native(engine, profile, str(claim))
+                    # 内置 questions 只改变线程工具设置，与 default 共用原生线程和控制权。
+                    if (sess is None and engine == "codex" and pcfg["protocol"] == "codex"
+                            and profile in ("default", "questions")
+                            and "questions" not in (self.cfg["engines"][engine].get("profiles") or {})):
+                        other = "questions" if profile == "default" else "default"
+                        sess = self.store.find_session_by_native(engine, other, str(claim))
                     if sess is not None:
+                        if workspace != sess["workspace"] and sess["origin"] == "claimed":
+                            # 首次认领的目录还未经原生端确认。仅允许纠正从未打开或派送过的失败认领。
+                            prior = self.store.session_jobs(sess["session_id"])
+                            if prior and all(
+                                j["state"] == "failed" and j["delivery"] == "not_sent"
+                                and not j["current_attempt"] and not self.store.find_events(j["job_id"], "session.opened")
+                                for j in prior
+                            ):
+                                self.store.update_session(sess["session_id"], workspace=workspace)
+                                sess = self.store.get_session(sess["session_id"])
                         self._check_binding(sess, engine, profile, workspace, access)
                         epoch = self._check_controller(sess, client_id, take, expect, request_id)
+                        self._check_session_origin(sess)
                     else:
                         sess = self.store.create_session(
                             new_id("ses"),
@@ -681,6 +721,30 @@ class Service(JobControls):
         jobs = self.store.session_jobs(target)
         return sess, (jobs[-1]["job_id"] if jobs else None)
 
+    def _handoff_text(self, parent: dict[str, Any] | None) -> str | None:
+        if not parent or parent["state"] != "completed":
+            return None
+        result = self.store.get_result(parent["job_id"])
+        return result["text"] if result and result["completeness"] == "complete" else None
+
+    def _check_session_origin(self, sess: dict[str, Any], *, dispatch: bool = False) -> None:
+        origin = self.store.branch_origin(sess["session_id"])
+        if not origin or (not dispatch and origin["state"] not in TERMINAL_STATES):
+            return
+        # fork 在建线程时复制历史，handoff 的资料随第一条业务输入交付。
+        if origin["branch"] == "handoff" and origin["delivery"] != "acknowledged":
+            raise XBError(
+                "resume_failed", "目标引擎未确认收到交接正文，无法继续。",
+                ids={"job_id": origin["job_id"]},
+                next_step="核对交接任务的投递记录和目标线程。投递未知时请勿重发。",
+            )
+        if not sess["native_session_id"]:
+            raise XBError(
+                "resume_failed", "来源任务未能建立原生会话，无法继续。",
+                ids={"job_id": origin["job_id"]},
+                next_step="核实来源任务后重新分支或交接。",
+            )
+
     def _check_binding(self, sess: dict[str, Any], engine: str, profile: str, workspace: str | None, access: str) -> None:
         problems = {}
         jobs = self.store.session_jobs(sess["session_id"])
@@ -728,7 +792,7 @@ class Service(JobControls):
                     continue
                 if job["state"] in TERMINAL_STATES:
                     continue
-                if job["cancel_state"] == "requested" and (job.get("cancel_epoch") or 0) < new_epoch:
+                if job["cancel_state"] == "requested" and job["cancel_epoch"] is not None and job["cancel_epoch"] < new_epoch:
                     self.store.update_job(job["job_id"], cancel_state="rejected_stale")
                     self.store.append_event(
                         job["job_id"], "cancel.rejected", {"reason": "stale_controller", "epoch": job.get("cancel_epoch")}
@@ -839,7 +903,9 @@ class Service(JobControls):
                         self.store.append_event(job_id, "cancel.unconfirmed", {
                             "reason": "native_client_required", "request_id": request_id, **extra,
                         }, attempt_id=active.attempt_id)
-                elif job["cancel_state"] in ("requested", "sent", "unconfirmed"):
+                elif job["cancel_state"] in ("requested", "sent") or (
+                    job["cancel_state"] == "unconfirmed" and not (observing and state == "native_queued")
+                ):
                     effect = "already_requested"
                 else:
                     if observing and state == "native_queued":
@@ -906,68 +972,65 @@ class Service(JobControls):
         if srt is None:
             return
         async with srt.lock:
-            try:
+            art = srt.active
+            if art is None or art.job_id != job_id or art.attempt_id != attempt_id or art.done.done():
+                return
+            wrote = False
+
+            def current() -> bool:
                 job = self.store.get_job(job_id)
-                sess = self.store.get_session(session_id)
-                if job is None or sess is None:
-                    return
-                if by == "controller" and sess["controller_epoch"] != epoch:
-                    if job["cancel_state"] == "requested":
-                        with self._tx():
-                            self.store.update_job(job_id, cancel_state="rejected_stale")
-                            self.store.append_event(
-                                job_id,
-                                "cancel.rejected",
-                                {"reason": "stale_controller", "epoch": epoch, "current_epoch": sess["controller_epoch"]},
-                            )
-                    return
-                if job["cancel_state"] not in ("requested",):
-                    return
-                art = srt.active
-                if art is None or art.job_id != job_id or art.attempt_id != attempt_id or art.done.done():
-                    return
-                if art.cancel_sent:
-                    return
-                art.cancel_sent = True
-            except StorageFailed:
-                return
-            try:
-                sent = await art.host.cancel(art)
-            except (ConnectionLost, RpcError, XBError) as exc:
-                self.attempt_event(art, "cancel.native_error", {"error": str(exc)}, source="service")
-                if not art.done.done() and self.store.get_job(job_id)["cancel_state"] == "requested":
-                    self.store.update_job(job_id, cancel_state="unconfirmed")
-                return
-            try:
-                with self._tx():
-                    cur = self.store.get_job(job_id)
-                    if cur and cur["cancel_state"] == "requested" and sent:
+                return (
+                    srt.active is art and not art.done.done() and job["current_attempt"] == attempt_id
+                    and job["cancel_state"] == ("sent" if wrote else "requested")
+                    and job["cancel_epoch"] == epoch
+                    and (epoch is None or self.store.get_session(session_id)["controller_epoch"] == epoch)
+                )
+
+            def guard(_):
+                nonlocal wrote
+                # 读队列、等待 Turn ID 和排队写管道都可能跨越控制权交接。
+                if not current() or self.stopping:
+                    raise _AbortWrite("cancel_superseded")
+                if isinstance(art.host, DesktopHost) and art.native_turn_id:
+                    raise XBError("wrong_target", "原生客户端已开始执行，请在该客户端停止。")
+                if not wrote:
+                    with self._tx():
                         self.store.update_job(job_id, cancel_state="sent")
-                    self.store.append_event(
-                        job_id, "cancel.sent" if sent else "cancel.deferred", {"by": by}, attempt_id=attempt_id
-                    )
-            except StorageFailed:
+                        self.store.append_event(job_id, "cancel.sent", {"by": by}, attempt_id=attempt_id)
+                    wrote = True
+
+            if not current():
                 return
-        self._spawn(self._cancel_confirm_timer(art))
+            try:
+                sent = await art.host.cancel(art, guard)
+            except (_AbortWrite, StorageFailed):
+                return
+            except (ConnectionLost, RpcError, XBError) as exc:
+                if current():
+                    with self._tx():
+                        self.store.update_job(job_id, cancel_state="unconfirmed")
+                        self.store.append_event(job_id, "cancel.native_error", {"error": str(exc)}, attempt_id=attempt_id)
+                        self.store.append_event(job_id, "cancel.unconfirmed", {"reason": str(exc)}, attempt_id=attempt_id)
+                return
+            if art.cancel_deferred and current():
+                self.emit(job_id, "cancel.deferred", {"by": by}, attempt_id=attempt_id)
+                return
+            if not sent and current():
+                with self._tx():
+                    self.store.update_job(job_id, cancel_state="unconfirmed")
+                    self.store.append_event(job_id, "cancel.unconfirmed", {"reason": "no_confirmation"}, attempt_id=attempt_id)
+                return
+        if not art.done.done():
+            self._spawn(self._cancel_confirm_timer(art))
 
     def deferred_cancel(self, art: AttemptRuntime) -> None:
-        async def _go() -> None:
-            try:
-                sent = await art.host.cancel(art)
-            except (ConnectionLost, RpcError, XBError) as exc:
-                self.attempt_event(art, "cancel.native_error", {"error": str(exc)}, source="service")
-                return
-            if sent:
-                try:
-                    with self._tx():
-                        cur = self.store.get_job(art.job_id)
-                        if cur and cur["cancel_state"] == "requested":
-                            self.store.update_job(art.job_id, cancel_state="sent")
-                        self.store.append_event(art.job_id, "cancel.sent", {"deferred": True}, attempt_id=art.attempt_id)
-                except StorageFailed:
-                    pass
-
-        self._spawn(_go())
+        art.cancel_deferred = False
+        job = self.store.get_job(art.job_id)
+        if job["cancel_state"] == "requested":
+            epoch = job["cancel_epoch"]
+            self._spawn(self._send_cancel(
+                art.session_id, art.job_id, art.attempt_id, epoch, by="controller" if epoch is not None else "xbridge"
+            ))
 
     async def _cancel_confirm_timer(self, art: AttemptRuntime) -> None:
         timeout = float(self.cfg["timeouts"]["cancel_confirm_s"])
@@ -986,14 +1049,14 @@ class Service(JobControls):
                 pass
 
     def _system_cancel(self, art: AttemptRuntime, reason: str) -> None:
-        if art.done.done() or art.cancel_sent:
+        if art.done.done():
             return
         try:
             with self._tx():
                 job = self.store.get_job(art.job_id)
-                if job is None or job["cancel_state"] in ("requested", "sent", "unconfirmed"):
+                if job is None or job["cancel_state"] in CANCELLING:
                     return
-                self.store.update_job(art.job_id, cancel_state="requested")
+                self.store.update_job(art.job_id, cancel_state="requested", cancel_epoch=None)
                 self.store.append_event(
                     art.job_id, "cancel.requested", {"by": "xbridge", "reason": reason}, attempt_id=art.attempt_id
                 )
@@ -1040,6 +1103,46 @@ class Service(JobControls):
                 "jobs": [job_view(self.store, j, self._live(j)) for j in jobs],
             }
         return job_view(self.store, job, self._live(job))
+
+    async def _op_wait(self, reader: asyncio.StreamReader, a: dict[str, Any]) -> dict:
+        ids = a.get("job_ids")
+        timeout = a.get("timeout")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+            raise XBError("invalid_argument", "请提供至少一个任务 ID。")
+        if timeout is not None and (
+            not isinstance(timeout, (float, int)) or not math.isfinite(timeout) or timeout < 0
+        ):
+            raise XBError("invalid_argument", "--timeout 必须是非负秒数。")
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        wake = asyncio.Event()
+        self._waiters.add(wake)
+        eof = asyncio.create_task(reader.read(1))
+        eof.add_done_callback(lambda _: wake.set())
+        try:
+            while True:
+                wake.clear()
+                if self.stopping or eof.done():
+                    raise XBError("service_unavailable", "等待连接已关闭，请按原任务 ID 查询。", retryable=True)
+                if self.storage_failed:
+                    raise XBError("storage_failure", "状态库写入失败，无法继续等待。")
+                jobs = []
+                for jid in dict.fromkeys(ids):
+                    job = self.store.get_job(jid)
+                    if not job:
+                        raise XBError("not_found", f"job {jid} not found")
+                    jobs.append(job_view(self.store, job, self._live(job)))
+                remaining = None if deadline is None else deadline - time.monotonic()
+                result = wait_view(jobs, wait_all=bool(a.get("all")), timeout=remaining is not None and remaining <= 0)
+                if result:
+                    return result
+                try:
+                    await asyncio.wait_for(wake.wait(), remaining)
+                except TimeoutError:
+                    pass  # 超时边界再读一次已提交的状态。
+        finally:
+            self._waiters.discard(wake)
+            eof.cancel()
+            await asyncio.gather(eof, return_exceptions=True)
 
     async def _op_result(self, client_id: str, a: dict[str, Any]) -> dict[str, Any]:
         job = self._find_job(client_id, a)
@@ -1367,6 +1470,9 @@ class Service(JobControls):
                 self._withdraw(job, note="cancelled before dispatch")
             return
         try:
+            if not job["branch"]:
+                # 按任务 ID 续聊或直接指定原生 ID 后，前序交接仍可能被撤回。
+                self._check_session_origin(sess, dispatch=True)
             pcfg = engine_profile(self.cfg, job["engine"], job["profile"])
             job["model"] = self.store.selected_model(job["session_id"])
         except XBError as exc:
@@ -1410,6 +1516,13 @@ class Service(JobControls):
 
     async def _ensure_host(self, srt: SessionRuntime, pcfg: dict[str, Any], job: dict[str, Any]) -> Host:
         observe = job["route"] == "desktop" or job["state"] == "reconciling"
+        # ACP 更新只有 sessionId。跨任务换连接并恢复原 ID，旧进程的迟到事件不能进入新任务。
+        # 同一任务内的插话仍使用原连接。共享宿主上其它会话保持运行。
+        fresh_acp = pcfg["protocol"] == "acp" and srt.last_job_id is not None
+        if fresh_acp and srt.host is not None:
+            await self._release_session(srt, reason="acp_turn_boundary")
+            if srt.host is not None or self.store.get_session(srt.session_id)["frozen_reason"]:
+                raise XBError("session_busy", "上一轮仍有原生活动，请先核对其结果。")
         if srt.host and bool(getattr(srt.host, "queue_only", False)) != observe:
             await self._release_session(srt, reason="route_change")
             if srt.host:
@@ -1418,6 +1531,8 @@ class Service(JobControls):
             self.emit(job["job_id"], "engine.attached", {"connection_id": srt.host.connection_id, "reused": True})
             return srt.host
         mode = "shared" if observe else pcfg.get("process_mode") or "per_session"
+        if fresh_acp:
+            mode = "per_session"
         access = job["access"]
         extra = list((pcfg.get("args_by_access") or {}).get(access) or [])
         if extra:
@@ -1616,6 +1731,9 @@ class Service(JobControls):
                     raise _AbortWrite("cancelled")
                 if srt.foreign_turns:
                     raise _AbortWrite("native_busy")
+                # 受理后来源可能因迟到的原生消息降级。写入意图落盘前再次核对。
+                if cur_job["branch"] == "handoff" and not self._handoff_text(self.store.get_job(cur_job["parent_job"])):
+                    raise _AbortWrite("handoff_source_changed")
                 with self._tx():
                     self.store.update_attempt(attempt_id, delivery="intent", intent_at=now_iso(), rpc_id=dumps(rpc_id))
                     self.store.update_job(job_id, state="dispatching", delivery="intent")
@@ -1641,6 +1759,8 @@ class Service(JobControls):
                     self.store.update_attempt(attempt_id, outcome="not_sent", ended_at=now_iso())
                     if abort.reason == "cancelled":
                         self._withdraw(cur, note="cancelled before the prompt was written")
+                    elif abort.reason == "handoff_source_changed":
+                        self._reject_job(cur, "wrong_target", "交接来源已失效或结果不完整，未派送。请重新核对来源任务。")
                     elif abort.reason == "native_busy":
                         self.store.update_job(job_id, state="queued", current_attempt=None)
                         self.store.append_event(job_id, "native.waiting_for_turn", {})
@@ -1688,12 +1808,11 @@ class Service(JobControls):
                         pass
 
     @staticmethod
-    def _final_text(art: AttemptRuntime) -> str | None:
+    def _final_text(art: AttemptRuntime) -> tuple[str | None, str | None]:
         if art.host.protocol == "acp":
-            return "".join(art.text_parts) if art.text_parts else None
-        if art.messages:
-            return list(art.messages.values())[-1]
-        return None
+            text = "".join(art.text_parts)
+            return (text if text.strip() else None), None
+        return select_answer(art.messages.values())
 
     def _evidence(self, art: AttemptRuntime, source: str) -> dict[str, Any]:
         attempts = self.store.attempts_for_job(art.job_id)
@@ -1725,18 +1844,20 @@ class Service(JobControls):
                     await asyncio.wait_for(art.tools_settled.wait(), float(self.cfg["timeouts"]["settle_s"]))
                 except asyncio.TimeoutError:
                     gaps.append("tool_calls_unfinished")
-            text = self._final_text(art)
+            text, answer_gap = self._final_text(art)
             source = "reconcile" if art.from_history else "live"
-            if art.host.protocol == "codex" and text is None and term.status == "completed" and not art.from_history:
+            if art.host.protocol == "codex" and (text is None or answer_gap) and term.status == "completed" and not art.from_history:
                 rec = await art.host.reconcile(art)
                 if rec and rec.get("text") is not None:
-                    text = rec["text"]
+                    text, answer_gap = rec["text"], rec.get("gap")
                     source = "reconcile"
                     self.attempt_event(art, "result.reconciled", {"method": "thread/read", "items": rec.get("items")}, source="reconcile")
-                else:
+                elif text is None:
                     gaps.append("final_text_missing")
             elif term.status == "completed" and text is None:
                 gaps.append("empty_reply")
+            if answer_gap:
+                gaps.append(answer_gap)
             if term.status == "completed" and any(p.get("outcome") in ("rejected", "cancel") for p in art.permissions):
                 gaps.append("permission_refused_during_turn")
             art.finalized = True
@@ -1753,7 +1874,7 @@ class Service(JobControls):
                     job = self.store.get_job(job_id)
                     assert job is not None
                     cancel = job["cancel_state"]
-                    if cancel in ("requested", "sent", "unconfirmed"):
+                    if cancel in CANCELLING:
                         cancel = "confirmed" if state == "cancelled" else "too_late"
                     if term.stop_reason == "queue_deleted":
                         cancel = "withdrawn"
@@ -1811,8 +1932,8 @@ class Service(JobControls):
         art.finalized = True
         info = payload if isinstance(payload, dict) else {"reason": str(payload)}
         reason = info.get("reason") if kind == "anomaly" else "connection_lost"
-        state = "outcome_unknown" if (art.acked or kind == "anomaly") else "delivery_unknown"
-        text = self._final_text(art)
+        state = "outcome_unknown" if art.acked else "delivery_unknown"
+        text, _ = self._final_text(art)
         try:
             with self._tx():
                 job = self.store.get_job(job_id)
@@ -1888,8 +2009,7 @@ class Service(JobControls):
             art.done.set_result(("rejected", error))
 
     def attempt_anomaly(self, art: AttemptRuntime, reason: str, details: dict[str, Any]) -> None:
-        if not art.acked:
-            self.attempt_acked(art, turn_id=details.get("turn_id"))
+        # 协议异常只记录原因。投递确认必须来自原生回执或能归属本次输入的证据。
         if not art.done.done():
             art.done.set_result(("anomaly", {"reason": reason, **details}))
 
@@ -1930,7 +2050,8 @@ class Service(JobControls):
 
     def native_request(self, art: AttemptRuntime, p: PendingRequest) -> None:
         job = self.store.get_job(art.job_id)
-        if (job or {}).get("access") == "full" and p.kind == "permission":
+        cancelling = job is not None and job["cancel_state"] in CANCELLING
+        if not cancelling and (job or {}).get("access") == "full" and p.kind == "permission":
             built = p.build("allow")
             if built is not None:
                 kind, payload = built
@@ -1940,7 +2061,7 @@ class Service(JobControls):
                 self.attempt_event(art, "permission.auto_allowed", rec)
                 return
         policy = self.cfg["policy"]["permission"]
-        if policy == "reject" and p.kind != "question":
+        if not cancelling and policy == "reject" and p.kind != "question":
             built = p.build("reject")
             if built is not None:
                 kind, payload = built
@@ -1951,6 +2072,8 @@ class Service(JobControls):
                 return
         art.pending[p.key] = p
         rec = {"key": p.key, "kind": p.kind, "outcome": "pending", **p.summary}
+        if cancelling:
+            rec["answerable"] = False
         art.permissions.append(rec)
         try:
             with self._tx():
@@ -1961,6 +2084,8 @@ class Service(JobControls):
         except StorageFailed:
             pass
         art.last_native_mono = time.monotonic()
+        if cancelling:
+            self._spawn(self._cancel_late_requests(art))
         timeout = float(self.cfg["policy"]["permission_timeout_s"])
         if timeout > 0:
             async def _timer() -> None:
@@ -1970,16 +2095,30 @@ class Service(JobControls):
 
             self._spawn(_timer())
 
-    async def resolve_pending(self, art: AttemptRuntime, p: PendingRequest, decision: str, *, by: str) -> None:
-        if art.pending.pop(p.key, None) is None:
+    async def _cancel_late_requests(self, art: AttemptRuntime) -> None:
+        """只结束迟到的反向请求，原生中断由 _send_cancel 发送一次。"""
+        srt = self.sessions.get(art.session_id)
+        if not srt:
             return
-        outcome = await art.host.answer_pending(art, p, decision)
-        self._record_resolution(art, p.key, outcome or "unanswerable", by)
+        async with srt.lock:
+            # 尚未写出的取消可能因控制权转交失效，仍由原取消流程负责。
+            job = self.store.get_job(art.job_id)
+            if not job or job["cancel_state"] not in ("sent", "unconfirmed"):
+                return
 
-    def pending_resolved_by_native(self, art: AttemptRuntime, key: str) -> None:
-        if art.pending.pop(key, None) is None:
-            return
-        self._record_resolution(art, key, "resolved_by_engine", "engine")
+            def guard(_):
+                if srt.active is not art or art.done.done() or self.stopping:
+                    raise _AbortWrite("cancel_superseded")
+
+            try:
+                await art.host.cancel_pending(art, guard)
+            except (_AbortWrite, ConnectionLost):
+                return
+
+    def resolve_pending(self, art: AttemptRuntime, p: PendingRequest, decision: str, *, by: str) -> None:
+        if art.pending.get(p.key) is p:
+            del art.pending[p.key]
+            self._record_resolution(art, p.key, decision, by)
 
     def _record_resolution(self, art: AttemptRuntime, key: str, outcome: str, by: str) -> None:
         for rec in art.permissions:

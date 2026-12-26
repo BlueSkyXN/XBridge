@@ -75,7 +75,7 @@ class PluginBundle(XBTestCase):
             (folder / "xbridge.py").write_text("raise RuntimeError('wrong module')\n")
         (self.cwd / "task.txt").write_text("plugin smoke")
 
-        def command(*args):
+        def command(*args, expected=0):
             result = subprocess.run(
                 [
                     sys.executable,
@@ -93,8 +93,18 @@ class PluginBundle(XBTestCase):
                 capture_output=True,
                 timeout=30,
             )
-            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
             return json.loads(result.stdout.splitlines()[-1])
+
+        for name in ("claude", "zcode"):
+            err = command("doctor", name, "--plan", "respond", "--json", expected=2)["error"]
+            self.assertEqual(err["code"], "invalid_argument")
+            self.assertCountEqual(err["details"]["known"], ENGINES)
+        for engine in ENGINES:
+            profile = ("--profile", "questions") if engine == "codex" else ()
+            plan = command("doctor", engine, *profile, "--plan", "respond", "--json")
+            self.assertTrue(plan["engines"][engine]["plan"])
+            self.assertFalse(self.x.socket_ok())
 
         for engine in ENGINES:
             with self.subTest(engine=engine):
@@ -117,4 +127,22 @@ class PluginBundle(XBTestCase):
                 self.assertEqual(command("result", job, "--json")["text"], "echo: plugin smoke")
                 self.assertFalse(self.x.socket_ok())
                 self.assertEqual(len(self.x.business(engine)), 1)
+        (self.cwd / "ask.txt").write_text(self.x.script({"question": {}}, {"say": "answered"}))
+        (self.cwd / "choice.txt").write_text("a\n")
+        jobs = []
+        for engine in ENGINES:
+            profile = ("--profile", "questions") if engine == "codex" else ()
+            j = command("submit", engine, *profile, "--route", "direct", "--cwd", ".", "--access", "read-only",
+                        "--prompt-file", "ask.txt", "--request-id", "ask-" + engine, "--json")["job_id"]
+            jobs.append(j)
+            wait = command("wait", j, "--timeout", "8", "--json", expected=10)
+            self.assertEqual(wait["reason"], "input_required")
+            question, = wait["jobs"][0]["pending_requests"]
+            response = command("submit", engine, "--respond", j, "--question-key", question["key"],
+                               "--prompt-file", "choice.txt", "--request-id", "reply-" + engine, "--json")
+            self.assertEqual(response["effect"], "answered")
+        self.assertEqual(command("wait", *jobs, "--all", "--timeout", "8", "--json")["ready"], jobs)
+        self.assertTrue(command("service", "stop", "--json")["stopped"])
+        for j in jobs:
+            self.assertEqual(command("result", j, "--json")["text"], "answered")
         self.assertFalse(list(package.rglob("__pycache__")))

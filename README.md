@@ -1,14 +1,28 @@
 # XBridge
 
-XBridge 是一个供 Claude Code 和 Codex 使用的本地插件。它可以把任务交给 AGY 或 Codex，退出后再接回进度，也可以把下一条消息加入已有的 Codex 桌面对话。
+XBridge 让一个客户端通过统一的本机命令行，无头控制另一个客户端。例如，Claude Code 可以让 AGY 分析项目，再把它的最终回复交给 Codex 复核。主控端退出后，后台服务继续持有原生连接，稍后可以按任务 ID 取回结果。
 
-直接执行时，XBridge 持有原生连接，支持实时观察、插话和取消。桌面协同时，原生客户端执行任务，XBridge 通过消息 ID 和轮次 ID 找回结果。投递结果不明确时暂停后续派送，避免重复执行。
+## 谁能控制谁
 
-## 当前状态
+| 客户端 | 主控端 A，发起任务 | 被控端 B，执行任务 |
+|---|---|---|
+| Claude Code | 通过 XBridge 插件和 Skill 调用 | 未提供 Claude Code 引擎 |
+| Codex | 通过 XBridge 插件和 Skill 调用 | `codex`，通过 Codex App Server 执行 |
+| Google Antigravity CLI（AGY） | 未提供专用插件 | `agy`，通过 `agy acp` 执行 |
+| ZCode | 未提供专用插件 | 未提供 ZCode 引擎 |
 
-- 已实现六个命令（`doctor`、`submit`、`status`、`watch`、`result`、`cancel`），以及 ACP 与 Codex App Server 两个适配器、SQLite 持久化、控制权、排队、取消、崩溃恢复和资源回收。
-- `submit` 支持模型选择、排队、编辑、提至队首、运行中插话、分支和跨引擎交接。用 `doctor ENGINE --plan ACTION` 查看协议路径。
-- Codex 桌面队列依赖实验性 `thread/queue/*`。已有线程必须已持久化，可能需要在原生客户端打开线程或继续已暂停的队列。已开始执行的桌面轮次请在桌面端插话或停止。
+主控端也可以是能运行本机 CLI、访问 XBridge 服务并读取 JSON 的脚本或其他应用。`submit ENGINE` 的 `ENGINE` 填被控端名称，内置值为 `codex` 和 `agy`。例如，Claude Code 调用 `xbridge submit codex …` 时，任务由 Codex 执行。
+
+**直接执行**用 `--route direct`，适合需要跟踪进度、回答业务问题、插话、取消或续聊的无头任务。**桌面排队**仅适用于已有的 Codex 持久线程，XBridge 把下一条消息加入原生队列并跟踪结果。当前轮次由桌面客户端控制，需要插话或停止时在桌面端操作。
+
+直接使用原生客户端时，由你在该客户端处理会话和交互。通过 XBridge，主控端可以用相同的任务 ID 查询进度、断线接回和核对投递状态，也可以跨引擎交接一条完整的最终回复。原生登录、模型调用和工具执行仍由被控端负责。交接不包含整段历史，也不提供桌面界面遥控。
+
+## 使用前须知
+
+本文对应当前源码。[v0.1.0 发布包](https://github.com/BlueSkyXN/XBridge/releases/tag/v0.1.0) 没有 `wait`、`submit --respond` 或内置的 Codex `questions` 档案。使用下文的[无头控制示例](#无头控制)前，先用所选插件的 `wait --help` 和 `submit --help` 核对命令。已有旧服务时，先按[升级步骤](#从旧版升级)切换。
+
+- `doctor` 检查环境，`submit` 派单或控制任务，`status` 查看状态，`wait` 等待一个或多个任务，`watch` 查看事件流，`result` 取回结果，`cancel` 取消任务。
+- `doctor ENGINE --plan ACTION` 预览协议路径。Codex 桌面队列依赖实验性 `thread/queue/*`，可能需要在原生客户端打开线程或继续已暂停的队列。投递结果不明确时暂停后续派送，避免重复执行。
 - 访问级别默认 `full`，被委派的 Agent 可改文件和执行命令。限制写入时显式使用 `--access read-only`。两个引擎都可能读取工作区外文件，未验证隔离的档案还需要显式允许。桌面队列沿用原生线程设置，不能承接只读任务。
 - 在沙箱里运行的调用端（例如 Codex 的只读模式）需要服务在沙箱外启动，并放行状态目录下的 Unix Socket。
 
@@ -92,7 +106,7 @@ python3 -I -B /path/to/xbridge-marketplace/plugins/xbridge/skills/xbridge/script
 export PYTHONPATH="$PWD/src"
 export XBRIDGE_CLIENT_ID=my-terminal    # 每个调用端用自己的身份
 
-python3 -m xbridge doctor               # 只读检查，不启动引擎
+python3 -m xbridge doctor               # 检查路径、版本和服务状态，不创建会话
 python3 -m xbridge doctor agy --handshake   # 启动引擎一次，只发 initialize
 
 python3 -m xbridge submit codex --cwd ./sample --request-id req-001 --prompt-file task.md \
@@ -114,7 +128,41 @@ XBRIDGE_CLIENT_ID=other python3 -m xbridge submit codex --resume JOB_ID \
 
 ## 继续已有工作
 
-以下命令中的 `xbridge` 是插件入口 `python3 -I -B "/path/to/plugin/skills/xbridge/scripts/run.py"` 的简写。每个示例都是独立操作，请设置唯一的 `XBRIDGE_CLIENT_ID`，换成实际的线程、任务和请求 ID。
+以下命令中的 `xbridge` 是插件入口 `python3 -I -B "/path/to/plugin/skills/xbridge/scripts/run.py"` 的简写。将 `A_ID` 换成主控会话的唯一标识，线程、任务和请求 ID 也换成实际值。在同一终端中可以设置 `XBRIDGE_CLIENT_ID` 代替每次指定 `--client-id`。
+
+### 无头控制
+
+例如，让 Claude Code 同时委派两个独立任务。下例允许写入，请在合适的工作区执行。每条命令使用同一个主控会话 ID，两次 `submit` 各返回一个 `job_id`，填入等待命令。需要 Codex 中途提问时可选用 `--profile questions`，续聊沿用该档案。AGY 支持固定选项问答。
+
+```sh
+xbridge --client-id A_ID submit codex --profile questions --route direct --cwd /path/to/project --request-id c1 --prompt-file task-c.md --json
+xbridge --client-id A_ID submit agy --route direct --cwd /path/to/project --request-id a1 --prompt-file task-a.md --json
+xbridge --client-id A_ID wait CODEX_JOB AGY_JOB --all --timeout 600 --json
+```
+
+`--all` 等待全部任务结束，`--any` 等首个任务结束。两者都会在需要介入时提前返回。主控端应解析 JSON，退出码 10 可能表示 `input_required`、`blocked`、`timeout` 或 `service_not_running`。退出码 0 表示达到等待条件，仍需对 `ready` 中的每个任务用 `result` 核对 `state`、`completeness` 和正文。
+
+若 `reason=input_required`，查看 `attention` 列出的任务及其 `pending_requests`。只回答 `kind=question` 且 `answerable=true` 的业务问题。先向用户确认需要决策的内容，再把答案写入文件。单题填写选项 ID 或允许的自由文本，多题使用问题 ID 到答案的 JSON 对象。以下假设提问的是 Codex。
+
+```sh
+xbridge --client-id A_ID status CODEX_JOB --json
+xbridge --client-id A_ID submit codex --respond CODEX_JOB --question-key ASK_KEY --prompt-file answer.txt --request-id c2 --json
+xbridge --client-id A_ID wait CODEX_JOB AGY_JOB --all --timeout 600 --json
+
+# 若仍需回答，先处理当前问题。只对进入 ready 的任务读取最终结果。
+xbridge --client-id A_ID result CODEX_JOB --json
+xbridge --client-id A_ID result AGY_JOB --json
+```
+
+若引擎只在最终文本里提问，本轮已结束，用 `--resume` 在原会话发下一轮，保留原档案和访问级别。以下命令延续上面的 Codex 任务。
+
+```sh
+xbridge --client-id A_ID submit codex --resume CODEX_JOB --profile questions --route direct --request-id c3 --prompt-file next.md --json
+```
+
+若服务退出，先运行 `xbridge service start` 再查原任务。查询和等待只读已有记录，不会自行启动服务。返回原因与重试规则见 [CLI 契约](docs/contract.md#wait)。
+
+### 桌面协同与会话操作
 
 ```sh
 # 把下一轮交给已打开的原生 Codex 线程
@@ -128,14 +176,25 @@ xbridge submit codex --promote JOB_ID --request-id first-1 --json
 # 只对 XBridge 直接持有的活动轮插话
 xbridge submit codex --steer JOB_ID --expect-turn TURN_ID --request-id steer-1 --prompt-file correction.md --json
 
-# 从完成的任务分支，或把最终回复交给另一个引擎
+# 从已完成的 Codex 任务分支
 xbridge submit codex --fork JOB_ID --request-id fork-1 --prompt-file alternative.md --json
-xbridge submit agy --handoff JOB_ID --cwd /path/to/project --request-id review-1 --prompt-file review.md --json
+
+# 核对 AGY 的完整回复后，交给新的 Codex 会话复核。接下来等待新返回的 job_id。
+xbridge --client-id A_ID submit codex --handoff AGY_JOB --route direct --cwd /path/to/project \
+    --request-id review-1 --prompt-file review.md --json
 ```
 
 ## 从旧版升级
 
-两个宿主默认共用同一用户的 `~/.xbridge`。先用原版本 `xbridge status --all` 检查活动任务，待工作结束后执行 `xbridge service stop`。服务繁忙时保留原版本运行，避免强停。更新插件后先用 `doctor` 检查环境。新版服务首次打开状态库会在事务中为 v1 增加协作字段并更新到 v2。旧版无法写入新版状态库，升级后应使用兼容 v2 的运行时。迁移失败时保留原状态目录，排除故障再启动。
+Claude Code 和 Codex 默认共用 `~/.xbridge` 下的服务和状态库。**公开版 v0.1.0 和本版都使用状态库 v2**，旧版仍能启动服务并写入同一个库。两者的程序版本字段也可能都显示 `0.1.0`。
+
+1. 暂停两个宿主的新提交，用原版本 `xbridge status --all` 检查任务。待活动任务和队列处理完后执行 `xbridge service stop`。若返回 `session_busy`，先处理剩余任务，避免强停。
+2. 将共用状态目录的插件和 CLI 一起切换到同一套代码，重新打开宿主会话。确认 `xbridge wait --help` 能显示用法，`xbridge submit --help` 列出了 `--respond`，再用新版 `xbridge service start` 启动服务。
+3. 用 `xbridge doctor --json` 检查服务和 `store.schema_version`。若本地帮助里有 `wait`，执行时却返回 `unknown operation 'wait'`，检查旧宿主是否又启动了旧服务，按上面步骤重新切换。
+
+升级保留已有结果及其完整性标记。旧版曾把仅含 Codex 进度消息或 AGY 空白字符的回复记为 `complete`，这些记录仍可能通过 `--handoff`。交接旧任务前，请用 `xbridge result JOB --json` 核对正文，确认包含可交接的最终答复。
+
+只有更早的 v1 状态库才涉及 v1 → v2 迁移。服务首次以写入方式打开时，在事务中增加协作字段。仅支持 v1 的运行时无法写入 v2。迁移失败时保留原状态目录，排除故障后再启动。
 
 ## 测试
 

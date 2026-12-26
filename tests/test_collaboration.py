@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from typing import ClassVar
 
 from tests.harness import XBTestCase
@@ -273,6 +274,69 @@ class DesktopQueue(XBTestCase):
         self.assertEqual(queued["route"], "desktop")
         self.assertEqual([b["method"] for b in x.business("codex")], ["turn/start", "thread/queue/add"])
 
+    def test_correct_claim_after_first_preflight_used_wrong_workspace(self):
+        x = self.x
+        args = ("--native-session", self.tid, "--access", "full")
+        bad = x.job("codex", "wrong", cwd=x.ws["ws2"], extra=args)
+        self.assertEqual(x.wait_state(bad, {"failed"})["error"]["code"], "binding_mismatch")
+        x.stop_service()
+        x.start_service()
+        j = self.submit()
+        self.pending(j)
+        self.assertEqual([b["text"] for b in x.business("codex")], ["same"])
+        self.assertError(x.submit("codex", "other", cwd=x.ws["ws2"], extra=args, expect_ok=False), "binding_mismatch")
+        x.cli("cancel", j, "--json")
+        x.wait_state(j, {"cancelled"})
+
+    def test_recovered_pending_input_can_be_withdrawn_again_explicitly(self):
+        x = self.x
+        x.stop_service()
+        x.start_service("delay_cancel_send=8")
+        j = self.submit()
+        self.pending(j)
+        original = ("cancel", j, "--request-id", "first", "--json")
+        self.assertEqual(x.cli(*original).data["effect"], "requested")
+        x.service.kill()
+        x.service.wait(5)
+        x.start_service()
+        self.assertEqual(self.pending(j)["cancel"], "unconfirmed")
+        self.assertTrue(x.cli(*original).data["replayed"])
+        self.assertEqual(len(self.load()["queue"]), 1)
+        self.assertEqual(x.cli("cancel", j, "--request-id", "retry", "--json").data["effect"], "requested")
+        self.assertEqual(x.wait_state(j, {"cancelled"})["cancel"], "withdrawn")
+        self.assertFalse(self.load()["queue"])
+        self.assertEqual(len(x.business("codex")), 1)
+
+    def test_withdraw_preserves_desktop_edits(self):
+        j = self.submit()
+        self.pending(j)
+        d = self.load()
+        d["queue"][0]["input"][0]["text"] = "edited by user"
+        self.save(d)
+        self.x.cli("cancel", j, "--json")
+        self.x.wait_for(lambda: self.x.status(j)["cancel"] in ("withdrawn", "unconfirmed"))
+        self.assertEqual(self.load()["queue"], d["queue"])
+        self.assertEqual(self.x.status(j)["cancel"], "unconfirmed")
+
+    def test_ambiguous_message_id_across_pages_freezes(self):
+        j = self.submit()
+        mid = self.pending(j)["client_message_id"]
+        turns = [self.turn(mid, "one"), self.turn("other", "other"), self.turn(mid, "two")]
+        self.save({**self.load(), "queue": [], "turns": turns})
+        st = self.x.wait_state(j, {"completed", "outcome_unknown"})
+        self.assertEqual(st["state"], "outcome_unknown")
+        self.assertIsNotNone(st["session_frozen"])
+
+    def test_desktop_partial_answer_is_not_a_complete_handoff(self):
+        j = self.submit()
+        st = self.pending(j)
+        turn = self.turn(st["client_message_id"], "mine", "partial")
+        turn["items"][1]["phase"] = "partial_answer"
+        self.save({**self.load(), "queue": [], "turns": [turn]})
+        self.x.wait_state(j, {"completed"})
+        self.assertEqual(self.x.result(j)["completeness"], "partial")
+        self.assertError(self.x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+
 
 class DirectControls(XBTestCase):
     def test_control_replay_and_targeted_steering(self):
@@ -387,7 +451,7 @@ class DirectControls(XBTestCase):
         old = x.wait_state(j, {"completed"})
         x.stop_service()
         # 只在临时夹具还原 v1 表结构，不触碰既有数据库。
-        with sqlite3.connect(x.home / "xbridge.db") as db:
+        with closing(sqlite3.connect(x.home / "xbridge.db")) as db, db:
             db.execute("DROP INDEX message_identity")
             db.execute("DROP TABLE session_models")
             for col in ("route", "branch", "parent_job", "native_home", "queued_submission_id", "client_message_id"):
@@ -395,7 +459,7 @@ class DirectControls(XBTestCase):
             db.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
         self.assertEqual(x.status(j)["last_seq"], old["last_seq"])
         # 在最后写版本号时注入故障，确认所有列在同一事务里回滚，重试仍能迁移。
-        with sqlite3.connect(x.home / "xbridge.db") as db:
+        with closing(sqlite3.connect(x.home / "xbridge.db")) as db, db:
             db.execute(
                 "CREATE TRIGGER block_upgrade BEFORE INSERT ON meta WHEN NEW.key='schema_version' "
                 "BEGIN SELECT RAISE(ABORT,'test migration failure'); END"
@@ -404,7 +468,7 @@ class DirectControls(XBTestCase):
         self.assertEqual(failed.wait(8), 3)
         self.assertNotIn("route", {r["name"] for r in x.rows("PRAGMA table_info(jobs)")})
         self.assertEqual(x.rows("SELECT value FROM meta WHERE key='schema_version'")[0]["value"], "1")
-        with sqlite3.connect(x.home / "xbridge.db") as db:
+        with closing(sqlite3.connect(x.home / "xbridge.db")) as db, db:
             db.execute("DROP TRIGGER block_upgrade")
         x.start_service()
         self.assertEqual(x.rows("SELECT value FROM meta WHERE key='schema_version'")[0]["value"], "2")

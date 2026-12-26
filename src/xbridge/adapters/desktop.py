@@ -191,6 +191,7 @@ class DesktopHost(CodexHost):
             self.svc.deferred_cancel(art)
 
     async def _find_turn(self, art: AttemptRuntime) -> tuple[dict, dict] | None:
+        found = None
         async for page in self._pages(
             "thread/turns/list", art.native_session_id, sortDirection="desc", itemsView="full"
         ):
@@ -200,14 +201,17 @@ class DesktopHost(CodexHost):
                 for m in t.get("items", [])
                 if m.get("type") == "userMessage" and m.get("clientId") == art.client_message_id
             ]
-            if len(matches) > 1:
+            if len(matches) > 1 or (found and matches):
                 raise XBError("binding_mismatch", "more than one native message matched")
             if matches:
                 turn, message = matches[0]
                 if not turn.get("id") or (art.native_turn_id and art.native_turn_id != turn["id"]):
                     raise XBError("binding_mismatch", "the native turn changed during reconciliation")
-                return turn, message
-        return None
+                # 首次绑定和最终取回时核对跨页冲突。中间轮询已有轮次时避免反复读取整个长对话。
+                if art.native_turn_id and not confirmed_terminal(turn):
+                    return turn, message
+                found = (turn, message)
+        return found
 
     def _record_turn(self, art: AttemptRuntime, turn: dict, message: dict) -> None:
         if not art.native_turn_id or not art.acked or self.svc.store.get_job(art.job_id)["state"] == "reconciling":
@@ -228,13 +232,10 @@ class DesktopHost(CodexHost):
         if _message_text(message) != job["prompt"]:
             art.gaps.append("native_input_changed")
         items = turn["items"]
-        replies = [
-            m
-            for m in items[items.index(message) + 1 :]
-            if m.get("type") == "agentMessage" and m.get("phase") != "commentary" and m.get("text")
-        ]
-        if replies:
-            art.messages["final"] = replies[-1]["text"]
+        art.messages = {
+            str(index): item for index, item in enumerate(items[items.index(message) + 1 :])
+            if item.get("type") == "agentMessage"
+        }
         if sum(i.get("type") == "userMessage" for i in items) > 1:
             art.gaps.append("shared_turn")
         art.from_history = True
@@ -315,7 +316,7 @@ class DesktopHost(CodexHost):
         )
         return await asyncio.wait_for(fut, float(self.svc.cfg["timeouts"]["control_s"]))
 
-    async def cancel(self, art: AttemptRuntime) -> bool:
+    async def cancel(self, art: AttemptRuntime, before_write) -> bool:
         if not art.queued_submission_id and not art.native_turn_id:
             art.cancel_deferred = True
             return False
@@ -323,25 +324,13 @@ class DesktopHost(CodexHost):
         if not item:
             if art.done.done():
                 return False
-            self.svc.store.update_job(art.job_id, cancel_state="unconfirmed")
-            self.svc.emit(
-                art.job_id, "cancel.unconfirmed", {"reason": "not_in_queue", "next": "stop in the native client"}
-            )
             art.wake.set()
-            return False
-
-        def guard(_):
-            job = self.svc.store.get_job(art.job_id)
-            sess = self.svc.store.get_session(art.session_id)
-            if (
-                art.done.done()
-                or job["cancel_state"] != "requested"
-                or job["cancel_epoch"] != sess["controller_epoch"]
-            ):
-                raise XBError("stale_controller", "cancel no longer targets a pending native message")
+            raise XBError("wrong_target", "消息已离开队列，请在原客户端核对执行情况。")
+        if item.get("input") != text_input(self.svc.store.get_job(art.job_id)["prompt"]):
+            raise XBError("binding_mismatch", "原生客户端已编辑消息，请在原客户端核对并撤回。")
 
         try:
-            result = await self.mutate(art, "delete", {"queuedSubmissionId": item["id"]}, guard)
+            result = await self.mutate(art, "delete", {"queuedSubmissionId": item["id"]}, before_write)
         except TimeoutError:
             result = {}
         if isinstance(result, dict) and result.get("deleted") is True and not art.done.done():

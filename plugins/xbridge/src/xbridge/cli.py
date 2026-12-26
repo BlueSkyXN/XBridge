@@ -1,13 +1,15 @@
-"""xbridge 命令行：doctor、submit、status、watch、result、cancel，以及 service 管理命令。"""
+"""xbridge 命令行：doctor、submit、status、wait、watch、result、cancel，以及 service 管理命令。"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import socket
 import sys
 import uuid
+from threading import TIMEOUT_MAX
 from typing import Any
 
 from . import SCHEMA_VERSION
@@ -16,7 +18,7 @@ from .config import load_config, resolve_paths
 from .doctor import run_doctor
 from .errors import EXIT_NOT_FINAL, EXIT_OK, EXIT_STREAM, EXIT_UNKNOWN, EXIT_USAGE, XBError
 from .store import TERMINAL_STATES, UNKNOWN_STATES, Store
-from .views import job_view, live_default, result_view
+from .views import NEXT_STEPS, job_view, live_default, result_view, wait_view
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,20 +28,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     d = sub.add_parser("doctor", help="check paths, versions, service and recorded capabilities")
-    d.add_argument("engine", nargs="?")
+    d.add_argument("engine", nargs="?", help="target engine (built in: codex, agy)")
     d.add_argument("--profile", default="default")
     d.add_argument("--handshake", action="store_true", help="start the engine once and send initialize only")
-    d.add_argument("--plan", choices=["submit", "resume", "desktop", "steer", "fork", "handoff"],
+    d.add_argument("--plan", choices=["submit", "resume", "desktop", "steer", "respond", "fork", "handoff"],
                    help="preview the native operations without creating a session")
     d.add_argument("--json", action="store_true")
 
     s = sub.add_parser("submit", help="durably queue one task and return its receipt")
-    s.add_argument("engine")
+    s.add_argument("engine", help="target engine (built in: codex, agy)")
     s.add_argument("--cwd", help="workspace for a new session")
     s.add_argument("--request-id", help="caller-chosen idempotency key (generated if omitted)")
     s.add_argument("--prompt-file", help="read the task from this file ('-' for stdin)")
     s.add_argument("--prompt", help="task text (prefer --prompt-file)")
-    s.add_argument("--profile", default="default")
+    s.add_argument("--profile", default="default", help="engine profile (Codex direct: questions for native user input)")
     s.add_argument("--model", help="exact native model ID for a new session or handoff")
     s.add_argument("--access", default="full", choices=["full", "read-only"], help="full (default): the engine may write and run commands; read-only: writes are blocked")
     s.add_argument("--resume", help="continue the session of this job_ or ses_ id")
@@ -49,6 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--handoff", metavar="JOB", help="give a new session the selected job's visible result")
     for action, description in (
         ("steer", "append input to the specified running job"),
+        ("respond", "answer a pending business question on this job"),
         ("edit", "replace a waiting job's prompt"),
         ("promote", "move a waiting job to the head of its queue"),
         ("reconcile", "look up an uncertain Codex delivery without sending again"),
@@ -58,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--route", choices=["auto", "direct", "desktop"], default="auto",
                    help="auto prefers native queues for external Codex threads, direct never delegates")
     s.add_argument("--expect-turn", help="only steer this active Codex turn")
+    s.add_argument("--question-key", help="key from status.pending_requests for --respond")
     s.add_argument("--take-control", action="store_true")
     s.add_argument("--expect-epoch", type=int)
     s.add_argument("--accept-unverified-isolation", action="store_true")
@@ -70,12 +74,20 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--limit", type=int, default=20)
     st.add_argument("--json", action="store_true")
 
+    wait = sub.add_parser("wait", help="wait for a job to finish or require attention")
+    wait.add_argument("job_ids", nargs="+", metavar="JOB")
+    mode = wait.add_mutually_exclusive_group()
+    mode.add_argument("--any", action="store_true", help="return on the first terminal job (default)")
+    mode.add_argument("--all", action="store_true", help="wait for all jobs unless intervention is needed")
+    wait.add_argument("--timeout", type=float, help="maximum wait in seconds")
+    wait.add_argument("--json", action="store_true")
+
     w = sub.add_parser("watch", help="replay events after a cursor, then follow live events")
     w.add_argument("job_id")
     w.add_argument("--after", type=int, default=0)
     w.add_argument("--jsonl", action="store_true")
     w.add_argument("--no-follow", action="store_true")
-    w.add_argument("--timeout", type=float)
+    w.add_argument("--timeout", type=float, help="socket inactivity timeout in seconds (positive)")
 
     r = sub.add_parser("result", help="show the execution receipt of a job")
     r.add_argument("job_id")
@@ -128,7 +140,9 @@ def _error(exc: XBError, machine: bool) -> int:
 
 
 def _read_prompt(args: argparse.Namespace) -> str:
-    if args.prompt_file:
+    if args.prompt_file is not None and args.prompt is not None:
+        raise XBError("invalid_argument", "请只用 --prompt-file 或 --prompt 中的一种提供正文。")
+    if args.prompt_file is not None:
         if args.prompt_file == "-":
             return sys.stdin.read()
         try:
@@ -148,7 +162,9 @@ def _read_prompt(args: argparse.Namespace) -> str:
 # ---------------------------------------------------------------------------
 def cmd_submit(args, client: ServiceClient) -> int:
     request_id = args.request_id or f"req-{uuid.uuid4().hex}"
-    control = next((n for n in ("steer", "edit", "promote", "reconcile", "release") if getattr(args, n)), None)
+    control = next((n for n in ("steer", "respond", "edit", "promote", "reconcile", "release") if getattr(args, n) is not None), None)
+    if bool(args.question_key) != (control == "respond"):
+        raise XBError("invalid_argument", "--respond 与 --question-key 必须一起使用。")
     if args.resume and (control or args.fork or args.handoff or args.native_session):
         raise XBError("invalid_argument", "--resume cannot be combined with another target")
     if args.expect_turn and control != "steer":
@@ -157,7 +173,7 @@ def cmd_submit(args, client: ServiceClient) -> int:
         raise XBError("invalid_argument", "--model requires a new session or --handoff")
     if control and (args.cwd or args.route != "auto" or args.accept_unverified_isolation):
         raise XBError("invalid_argument", "controls use the existing job's workspace and route")
-    needs_prompt = not control or control in ("steer", "edit")
+    needs_prompt = not control or control in ("steer", "edit", "respond")
     if not needs_prompt and (args.prompt is not None or args.prompt_file):
         raise XBError("invalid_argument", f"--{control} takes no prompt")
     payload = {
@@ -172,6 +188,7 @@ def cmd_submit(args, client: ServiceClient) -> int:
         "native_session": args.native_session,
         "route": args.route, "fork": args.fork, "handoff": args.handoff,
         "control": control, "target": getattr(args, control) if control else None, "expect_turn": args.expect_turn,
+        **({"question_key": args.question_key} if control == "respond" else {}),
         "take_control": args.take_control,
         "expect_epoch": args.expect_epoch,
         "accept_unverified_isolation": args.accept_unverified_isolation,
@@ -189,7 +206,10 @@ def cmd_submit(args, client: ServiceClient) -> int:
     return EXIT_OK
 
 
-def _local_store(client: ServiceClient) -> Store:
+def _offline_store(client: ServiceClient, exc: XBError) -> Store:
+    # 调用端没有 Socket 权限时，不能把在线服务误报为已停止。
+    if exc.code != "service_unavailable" or not exc.retryable:
+        raise exc
     return Store(client.paths.db, readonly=True)
 
 
@@ -216,9 +236,7 @@ def cmd_status(args, client: ServiceClient) -> int:
     try:
         data = client.call("status", query)
     except XBError as exc:
-        if exc.code != "service_unavailable":
-            raise
-        store = _local_store(client)
+        store = _offline_store(client, exc)
         try:
             job = _local_job(store, client, args.job_id, args.request_id)
             if job is None:
@@ -238,12 +256,34 @@ def cmd_status(args, client: ServiceClient) -> int:
             data,
             (
                 "job_id", "request_id", "engine", "workspace", "session_id", "native_session_id", "state", "delivery",
-                "cancel", "hold", "attempt_id", "native_turn_id", "route", "client_message_id", "queued_submission_id",
+                "cancel", "hold", "blocked_by", "attempt_id", "native_turn_id", "route", "client_message_id", "queued_submission_id",
                 "branch", "parent_job", "queue_order", "business_inputs", "result", "controller",
-                "session_frozen", "connection", "observers", "last_seq", "last_native_at", "service", "error", "next",
+                "session_frozen", "connection", "observers", "pending_requests", "last_seq", "last_native_at", "service", "error", "next",
             ),
         )
     return EXIT_OK
+
+
+def cmd_wait(args, client: ServiceClient) -> int:
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout < 0):
+        raise XBError("invalid_argument", "--timeout 必须是非负秒数。")
+    ids = list(dict.fromkeys(args.job_ids))
+    try:
+        data = client.call("wait", {"job_ids": ids, "all": args.all, "timeout": args.timeout})
+    except XBError as exc:
+        store = _offline_store(client, exc)
+        try:
+            jobs = [job_view(store, _local_job(store, client, jid, None)) for jid in ids]
+            data = wait_view(jobs, wait_all=args.all)
+        finally:
+            store.close()
+    if args.json:
+        _print_json(data)
+    else:
+        print(data["reason"])
+        for job in data["jobs"]:
+            print(f"{job['job_id']}  {job['engine']}  {job['state']}  {job['next'] or ''}".rstrip())
+    return _watch_exit(data["reason"])
 
 
 def _watch_exit(reason: str) -> int:
@@ -267,11 +307,15 @@ def _show_line(item: dict[str, Any], jsonl: bool) -> None:
         print(f"[{ev['seq']}{mark}] {ev['kind']} {brief or ''}".rstrip())
     elif kind == "end":
         print(f"-- end: {item.get('reason')} (last_seq {item.get('last_seq')}, state {item.get('state')})")
+        if item.get("next"):
+            print(item["next"])
     elif kind == "notice":
         print(f"-- notice: {json.dumps(item, ensure_ascii=False)}")
 
 
 def cmd_watch(args, client: ServiceClient) -> int:
+    if args.timeout is not None and not 0 < args.timeout <= TIMEOUT_MAX:
+        raise XBError("invalid_argument", "--timeout 需要有效的正秒数。只回放已有事件请用 --no-follow。")
     query = {"job_id": args.job_id, "after": args.after, "follow": not args.no_follow}
     last = args.after
     try:
@@ -290,10 +334,8 @@ def cmd_watch(args, client: ServiceClient) -> int:
         _show_line({"type": "end", "reason": "timeout", "last_seq": last}, args.jsonl)
         return EXIT_NOT_FINAL
     except XBError as exc:
-        if exc.code != "service_unavailable":
-            raise
+        store = _offline_store(client, exc)
     # 服务未运行：回放已落盘的事件，不会再有实时事件。
-    store = _local_store(client)
     try:
         job = _local_job(store, client, args.job_id, None)
         assert job is not None
@@ -317,7 +359,10 @@ def cmd_watch(args, client: ServiceClient) -> int:
             reason = "unknown"
         else:
             reason = "service_not_running"
-        _show_line({"type": "end", "reason": reason, "last_seq": cursor, "state": job["state"]}, args.jsonl)
+        end = {"type": "end", "reason": reason, "last_seq": cursor, "state": job["state"]}
+        if reason == "service_not_running":
+            end["next"] = NEXT_STEPS[reason]
+        _show_line(end, args.jsonl)
         return _watch_exit(reason)
     finally:
         store.close()
@@ -327,9 +372,7 @@ def cmd_result(args, client: ServiceClient) -> int:
     try:
         data = client.call("result", {"job_id": args.job_id, "attempt_id": args.attempt})
     except XBError as exc:
-        if exc.code != "service_unavailable":
-            raise
-        store = _local_store(client)
+        store = _offline_store(client, exc)
         try:
             job = _local_job(store, client, args.job_id, None)
             assert job is not None
@@ -433,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_submit(args, client)
         if args.cmd == "status":
             return cmd_status(args, client)
+        if args.cmd == "wait":
+            return cmd_wait(args, client)
         if args.cmd == "watch":
             return cmd_watch(args, client)
         if args.cmd == "result":

@@ -4,23 +4,25 @@
 
 ## 通用约定
 
+主控端 A 通过 CLI 调用服务。Claude Code 和 Codex 的插件都使用这个入口。`doctor` 和 `submit` 中的 `ENGINE` 指被控端 B，内置名称为 `codex`（Codex App Server）和 `agy`（Antigravity CLI 的 ACP 接口）。`xbridge doctor --json` 的 `engines` 列出当前配置的引擎。`claude` 和 `zcode` 均非内置目标。
+
 | 项 | 规则 |
 |---|---|
 | 调用端身份 | `--client-id` 或 `$XBRIDGE_CLIENT_ID`，默认 `local-user`。请求去重、`status --request-id` 和控制权都按此身份划分。每个 Agent 会话应设置自己的身份 |
 | 请求 ID | `submit`、`cancel` 的 `--request-id` 由调用方生成并自行保存；省略时 CLI 会生成一个（非 JSON 模式下打印到 stderr）。同 ID 同内容返回原记录；内容有任何变化返回 `request_conflict` |
-| 任务正文 | 优先用 `--prompt-file PATH`（`-` 表示 stdin），避免正文出现在进程参数里 |
+| 任务正文 | `--prompt-file PATH`（`-` 表示 stdin）与 `--prompt TEXT` 二选一。优先用文件或标准输入，避免正文出现在进程参数里 |
 | 状态目录 | `--home` 或 `$XBRIDGE_HOME`，默认 `~/.xbridge` |
-| 服务 | `submit`、`cancel`、`doctor --handshake` 会按需启动服务；`status`、`result`、`watch` 在服务未运行时只读 SQLite，且不会启动服务。连接 Socket 被拒（调用端在沙箱里）时返回 `service_unavailable`，不会再拉起服务；`doctor` 的 `service.running` 此时为 `null`，并附 `error` |
+| 服务 | `submit`、`cancel`、`doctor --handshake` 会按需启动服务。`status`、`result`、`wait`、`watch` 在服务未运行时只读 SQLite。若仍有任务需要核对，运行 `xbridge service start` 后再查原任务 ID。调用端没有 Socket 连接权限时，这四个查询返回 `service_unavailable`（退出码 3），`doctor` 的 `service.running` 为 `null`，并附 `error` |
 
 ## 命令
 
 ### doctor
 
 ```sh
-xbridge doctor [ENGINE] [--profile P] [--handshake | --plan submit|resume|desktop|steer|fork|handoff] [--json]
+xbridge doctor [ENGINE] [--profile P] [--handshake | --plan submit|resume|desktop|steer|respond|fork|handoff] [--json]
 ```
 
-默认只检查路径、`--version`、服务状态、存储状态和已记录的握手结果，不启动引擎，不创建会话。`--handshake` 会启动引擎一次，只发送 `initialize`，然后关闭，并把能力摘要写入 `connections.handshake`。
+默认检查路径、运行版本查询并读取服务、存储和已有握手记录，不创建原生会话。`--handshake` 会启动引擎一次，完成初始化后关闭，并把能力摘要写入 `connections.handshake`。
 
 每个引擎报告发现路径、版本、上次握手、`operations` 和最近一次打开会话时记录的 `last_session`。模型列表缺失时为 null。`--plan` 预览适配器路径，实际模型和原生接口能力在派送时核对。
 
@@ -47,15 +49,18 @@ xbridge submit ENGINE (--cwd DIR | --resume JOB_OR_SESSION | --native-session ID
 | 选项 | 含义 |
 |---|---|
 | `--cwd` | 新会话的工作区，按 realpath 规范化并保存 |
-| `--resume` | 在某个任务（`job_…`）或会话（`ses_…`）所在的会话上继续。引擎、档案、工作区必须一致，否则返回 `binding_mismatch` |
+| `--resume` | 在某个任务（`job_…`）或会话（`ses_…`）所在的会话上继续。引擎、档案、工作区和访问级别必须一致，否则返回 `binding_mismatch` |
+| `--profile` | 默认 `default`。Codex 直接执行可用内置 `questions` 档案。两者共享原生线程，已绑定线程须使用原档案，换档案重新指定 `--native-session` 会返回 `binding_mismatch`。自定义同名档案优先 |
 | `--native-session` | 目标原生会话 ID，必须提供匹配的工作区。首次指定 Codex 持久线程且允许 full 时，默认交给原生队列 |
 | `--route` | auto 默认新会话直接运行，已交给桌面的任务续聊时沿用原生队列。直接管理的 Codex 线程在恢复时报 active writer 时，允许 full 且未固定模型才可转入原生队列。direct 限定直接执行，desktop 限定已有 Codex 线程 |
 | `--model` | 新会话或交接可指定精确模型 ID。Codex 分页查询 model/list 并核对线程回报，AGY 对照会话提供的模型列表选取。已选模型随直接会话绑定 |
 | `--fork` | 从已完成任务创建独立原生分支，保留引擎、档案、访问级别和工作区。Codex 截止到目标轮，AGY 仅从会话当前末端分支 |
-| `--handoff` | 在目标工作区新建会话，将完整可见结果作为 JSON 参考数据附在新任务正文前。保存来源任务 ID，拒绝未完成或结果不全的任务 |
+| `--handoff` | 在目标工作区新建会话，将完整可见结果作为 JSON 参考数据附在新任务正文前。受理时和写入前都核对来源。若排队期间来源降级，目标任务为 `rejected / not_sent`，错误码 `wrong_target` |
 | `--take-control --expect-epoch N` | 当前控制代次为 N 时原子取得控制权 |
 | `--access` | `full`（默认）：引擎按完整权限运行，工具权限请求由 XBridge 自动批准一次；`read-only`：写入被阻断。续接时必须与会话一致，否则 `binding_mismatch` |
 | `--accept-unverified-isolation` | 仅对 `read-only`：允许对 `isolation_verified: false` 的档案提交 |
+
+交接资料随第一条业务输入发送。若目标线程已经建立，交接正文却在投递前被撤回或拒绝，排队的后续任务会以 `resume_failed` 结束，之后按任务 ID、会话 ID 或原生 ID 继续也会被拒绝。交接续聊需要目标引擎确认接收（`delivery=acknowledged`）。放弃未知结果可以解冻会话，不能补充接收证据。投递未知时先核对目标线程，避免重复发送。
 
 回执示例（任务已可靠受理，尚未派送）：
 
@@ -74,6 +79,7 @@ xbridge submit ENGINE (--cwd DIR | --resume JOB_OR_SESSION | --native-session ID
 
 ```sh
 xbridge submit ENGINE (--steer JOB [--expect-turn TURN] | --edit JOB) --prompt-file F --request-id R --json
+xbridge submit ENGINE --respond JOB --question-key KEY --prompt-file F --request-id R --json
 xbridge submit ENGINE (--promote JOB | --release JOB | --reconcile JOB) --request-id R --json
 ```
 
@@ -82,6 +88,7 @@ xbridge submit ENGINE (--promote JOB | --release JOB | --reconcile JOB) --reques
 | 动作 | 回执与边界 |
 |---|---|
 | `--steer` | 直接执行的活动任务。Codex 校验当前轮，接纳后返回 steered。AGY 的 written 表示已写入，需等待原任务结算。等待权限或用户回答时暂停插话 |
+| `--respond` | 将明确的业务答案写回原请求，返回 `answered`。问题、任务、连接或控制权变化时拒绝旧请求。等待原任务继续执行，无需另发 prompt |
 | `--edit` | 仅替换等待中的任务正文。已入原生队列时核对消息身份和原文。交接任务若需改写，撤回后重新交接 |
 | `--promote` | 提到所在队列的队首。原生队列提交全量 ID 排列，不改变其余消息的相对顺序。遇到并发修改或回执不明时需重新核对 |
 | `--release` | 释放空闲的受管会话。桌面观察连接只解除本地绑定。活动工作、未决状态或本地排队会阻止释放 |
@@ -89,15 +96,59 @@ xbridge submit ENGINE (--promote JOB | --release JOB | --reconcile JOB) --reques
 
 `effect=unknown` 返回退出码 8。不要自动换请求 ID 重新发送，也不要把插话改成排队。桌面原生队列沿用原线程的模型和权限。每个会话最多交出一条未结算的 XBridge 任务，后续任务保留在本地队列。
 
+#### 回答业务问题
+
+当任务处于 `waiting_permission` 时，`status` 和 `wait` 的任务视图提供 `pending_requests` 数组。每个请求有一个临时 `key`。仅 `kind=question` 且 `answerable=true` 的请求支持回答。AGY 支持 `ask_question` 表单中的一道或多道固定单选题，以及旧版的 `interaction_` 选项问题。Codex 支持单题或多题。工具权限申请、保密问题、不支持的表单仍按原策略处理。
+
+对需要中途提问的 Codex 任务，可在新建时指定 `--route direct --profile questions`，之后用相同档案续聊。内置档案为线程启用 `features.default_mode_request_user_input`，并将 `message_user` 加入 `features.code_mode.excluded_tool_namespaces`，使提问工具可以独立于代码执行工具使用。它不修改 Codex 的配置文件。自定义同名档案优先。原生客户端版本和模型会影响工具是否可用；只有出现 `pending_requests` 才需要回答。若引擎以普通文本提问并结束本轮，核对结果后用 `--resume` 继续。
+
+```json
+{"key":"ask_…","kind":"question","answerable":true,"fields":[
+  {"id":"color","question":"选择配色","options":[{"id":"blue","label":"蓝色"}],"allow_text":false}
+]}
+```
+
+- 单题的答案文件写入选项 `id`，如 `blue`。当 `allow_text=true` 时也可以填写自由文本。多题使用 JSON 对象，键为每个 `fields[].id`，值为字符串，如 `{"color":"blue","note":"保留原配色"}`。每个题号必须恰好出现一次。缺题、重复题号、多余题号或无效选项都会被拒绝。
+- 用 `--prompt-file -` 从标准输入读取答案。写入前核对当前请求，重复相同的请求 ID 只重放回执。遇到 `wrong_target` 时重新查询待答列表。答案不会单独写入控制事件或回执，原生引擎可能在回复、工具输出或历史中引用答案。请勿传入凭据。
+
 ### status
 
 ```sh
 xbridge status [JOB_ID | --request-id R] [--all] [--limit N] [--json]
 ```
 
-返回任务视图：`state`、`delivery`、`cancel`、`hold`、`attempt_id`、`native_session_id`、`native_turn_id`、`business_inputs`（XBridge 写出业务输入的次数）、`result`（`pending` | `complete` | `partial` | `missing`）、`controller`、`session_frozen`、`connection`（`live` | `lost` | `idle_attached` | `none` | `unknown`）、`observers`、`last_seq`、`last_native_at`（最后一次原生证据的时间）、`service.running`、`error`、`next`。不带参数时列出本调用端最近的任务。
+指定任务 ID 或请求 ID 时返回任务视图。不指定时列出本调用端最近的任务。`wait` 的 `jobs` 使用同一视图。
 
-新增 `route`、`branch`、`parent_job`、`client_message_id`、`queued_submission_id`、`queue_order` 和 `steer_writes`。本地 queue_order 只决定尚未交出的任务顺序。`business_inputs` 统计原任务的派送意图次数，不能据此确定原生执行次数。`steer_writes` 单独计数。桌面连接显示 observer。`native_queued` 表示原生入队，`running` 表示已关联到轮次，`reconciling` 表示重启或手工核对中。
+| 用途 | 关键字段 |
+|---|---|
+| 确认目标 | `job_id`、`engine`、`profile`、`workspace`、`access`、`session_id`、`native_session_id`、`native_turn_id`、`attempt_id`、`controller` |
+| 决定下一步 | `state`、`delivery`、`cancel`、`hold`、`session_frozen`、`error`、`next`。`blocked_by` 指向需要先处理的前序任务，`pending_requests` 列出当前任务待处理的请求 |
+| 跟踪连接 | `service.running`、`connection`（`live`、`lost`、`idle_attached`、`observer`、`none` 或 `unknown`）、`observers`、`last_seq`、`last_native_at`（最后一次原生证据的时间） |
+| 核对结果 | `result` 为 `pending`、`complete`、`partial` 或 `missing`。`business_inputs` 统计原任务的派送意图次数，原生端是否收到要核对 `delivery`。插话写入次数由 `steer_writes` 单独统计 |
+| 跟踪队列与交接 | `route`、`branch`、`parent_job`、`client_message_id`、`queued_submission_id`。`queue_order` 只决定尚未交出的本地任务顺序 |
+
+桌面连接显示 `observer`。桌面任务的 `native_queued` 表示原生入队，`running` 表示已关联到轮次，`reconciling` 表示重启或手工核对中。
+
+### wait
+
+```sh
+xbridge wait JOB [JOB ...] [--any | --all] [--timeout SECONDS] [--json]
+```
+
+默认 `--any` 在首个任务结束时返回。`--all` 等待所有任务结束。等待期间任一任务需要处理时都会提前返回。按输入顺序去重任务 ID，`jobs` 返回各任务的状态视图，`ready` 列出已结束的任务 ID，`attention` 列出需处理的 ID。对已结束的任务另用 `result` 核对状态、完整性及正文。重复执行 `--any` 时只传尚未结束的 ID。
+
+| `reason` | 退出码 | 处理方式 |
+|---|---|---|
+| `terminal` | 0 | 已达到等待条件，结束的任务可能成功、失败或被撤回 |
+| `unknown` | 8 | 核对原生记录，不重新派送 |
+| `input_required` | 10 | 查看 `pending_requests` 和 `next`，只回答受支持的业务问题 |
+| `blocked` | 10 | 查看暂停、冻结或未确认的取消请求。若 `blocked_by` 有值，先查询该前序任务 |
+| `service_not_running` | 10 | 服务已停止，手动启动后核对原任务 |
+| `timeout` | 10 | 达到本次等待的总时限，任务继续执行。设为 0 立即检查，不指定则持续等待 |
+
+若多种情况同时出现，优先报告结果未知、服务停止、待输入、受阻，最后判断终态和超时。等待不会接手控制权，也不会取消任务。
+
+若已结束的任务因迟到消息导致会话冻结，该任务同时列入 `ready` 和 `attention`。单独等待它或用 `--all` 等待它和其他运行中的任务时，返回 `blocked`。先核对 `result` 和 `session_frozen.job_id`，确认后由控制者对该任务执行 `cancel` 解冻。解冻保留已降级的结果。
 
 ### watch
 
@@ -105,7 +156,7 @@ xbridge status [JOB_ID | --request-id R] [--all] [--limit N] [--json]
 xbridge watch JOB_ID [--after SEQ] [--jsonl] [--no-follow] [--timeout S]
 ```
 
-每行输出一个 JSON 对象。
+每行输出一个 JSON 对象。`--timeout` 取正秒数，限制连接连续无数据的等待时间。只回放已有事件用 `--no-follow`。需要限制等待总时长时用 `wait --timeout`。
 
 ```jsonl
 {"type": "watch", "job_id": "…", "after": 0, "last_seq": 12, "state": "running", "follow": true, "observer_id": "obs_…"}
@@ -136,7 +187,13 @@ xbridge result JOB_ID [--attempt A] [--json]
 }
 ```
 
-`text`：ACP 为本轮全部可见消息片段的拼接；Codex 为本轮最后一条 `agentMessage`。`gaps` 的可能取值：`tool_calls_unfinished`、`final_text_missing`、`empty_reply`、`permission_refused_during_turn`、`late_activity_after_stop`、`delivery_unknown`、`outcome_unknown`、`service_restarted`、`abandoned_unknown`、`not_sent`、`cancelled_before_dispatch`、`rejected_by_engine`。`result` 只是执行回执，用户目标是否达成要由指挥端另行核对。
+`text`：ACP 拼接本轮可见消息，保留有效正文的原始空格和换行。拼接后只有空白字符时，正文为 `null`，正常结束时记录 `empty_reply`。Codex 优先取最后一条 `final_answer`，忽略 `commentary`。只有阶段性答案或未完成的文本流时保留文字并标为 `partial`，缺少阶段字段的旧回复仍可使用。实时、历史补录和桌面执行采用相同规则。
+
+`result` 读取已经保存的判定。升级不会重新结算旧结果，`--handoff` 仍按库中保存的结果和完整性判断。使用旧任务前请核对正文，详见[升级说明](../README.md#从旧版升级)。
+
+AGY 1.6.4 在无法选定模型时可能只返回一条执行器初始化失败的警告，仍以 `end_turn` 结束。对仅含这条已知诊断且没有工具调用和用量的单次请求，XBridge 保留原始事件和 `stop_reason`，标记为 `failed`、`engine_unavailable` 和 `missing`，不把警告作为答案交接。
+
+`gaps` 包括 `partial_answer`、`tool_calls_unfinished`、`final_text_missing`、`empty_reply`、`permission_refused_during_turn`、`late_activity_after_stop`、`delivery_unknown`、`outcome_unknown`、`service_restarted`、`abandoned_unknown`、`not_sent`、`cancelled_before_dispatch`、`rejected_by_engine` 等。`result` 是执行回执，用户目标是否达成要由指挥端另行核对。
 
 ### cancel
 
@@ -151,12 +208,14 @@ xbridge cancel JOB_ID [--request-id R] [--attempt A] [--take-control --expect-ep
 | `withdrawn` | 未派送的任务，原子撤回 |
 | `requested` | 运行中的任务，已记录取消请求，等待原生终态确认（随后 `cancel` 变为 `sent` → `confirmed` / `too_late` / `unconfirmed`） |
 | `unconfirmed` | 已经观察到原生客户端在执行该轮，XBridge 没有发出中断。`ok=false`，退出码 8，按 `native_session_id`、`native_turn_id` 和 `next` 到原生客户端处理 |
-| `already_requested` | 已有取消在途，不会再发原生取消 |
+| `already_requested` | 直接执行已有取消在途或尚未获确认，不重复发送原生中断 |
 | `abandoned` | `delivery_unknown` / `outcome_unknown` 的任务，操作者放弃并解除会话冻结 |
 | `acknowledged` | 已终态但因迟到的原生活动冻结了会话，确认后解冻 |
 | `none` | 已终态，无动作 |
 
-桌面等待中的输入按队列 ID 定向删除，成功后为 `cancel=withdrawn`。若已消费，返回未确认或实际完成状态，需在原生客户端停止活动轮。放弃未知任务仅解除 XBridge 冻结，不能撤回原生客户端可能已接收的输入。
+直接执行时，`cancel=requested` 或 `sent` 期间暂停回答，`wait` 继续等终态或超时。`cancel=unconfirmed` 时 `wait` 返回 `blocked`，应通过 `status` 或 `watch` 核对原任务。取消生效前若控制权转交导致 `rejected_stale`，新控制者可处理仍有效的问题。原生中断已发出后，迟到的问答和审批请求按协议回取消。只有引擎确认停止才记为 `confirmed`，若引擎仍正常完成则记为 `too_late`。
+
+桌面等待中的输入会先核对消息 ID、队列 ID 和原文，匹配才定向删除，成功后为 `cancel=withdrawn`。若重启后仍为 `native_queued` 且 `cancel=unconfirmed`，可以在确认仍需撤回后用新请求 ID 再次请求撤回。已被原生客户端修改的消息请在原客户端处理。若已消费，需在原生客户端停止活动轮。放弃未知任务仅解除 XBridge 冻结，不能撤回原生客户端可能已接收的输入。
 
 ### service（管理命令）
 
@@ -164,11 +223,11 @@ xbridge cancel JOB_ID [--request-id R] [--attempt A] [--take-control --expect-ep
 
 ## 错误与退出码
 
-错误对象：`{"code", "message", "stage", "retryable", "next", "ids", "details"}`，机器模式下包在 `{"schema_version": 1, "ok": false, "error": {…}}` 里。
+命令执行出错时，机器模式返回 `{"schema_version": 1, "ok": false, "error": {…}}`。`error` 包含 `code`、`message`、`stage`、`retryable`、`next`、`ids` 和 `details`。若命令行解析阶段就失败，`argparse` 将用法提示写到 stderr，stdout 可能为空。
 
 | 退出码 | 错误码 |
 |---:|---|
-| 0 | 成功 |
+| 0 | 命令完成。任务是否成功要看 `state`，结果是否完整要看 `completeness` |
 | 1 | `internal_error` |
 | 2 | `invalid_argument`（含 argparse 用法错误） |
 | 3 | `service_unavailable`、`storage_failure` |
@@ -176,8 +235,8 @@ xbridge cancel JOB_ID [--request-id R] [--attempt A] [--take-control --expect-ep
 | 5 | `not_found` |
 | 6 | `event_gap`、`cursor_ahead`、`slow_consumer` |
 | 7 | `engine_unavailable`、`engine_protocol_error`、`auth_required`、`resume_failed` |
-| 8 | `result` / `watch` 遇到 `delivery_unknown` 或 `outcome_unknown`，控制回执为 `unknown`，或 `cancel` 直接返回 `unconfirmed` |
-| 10 | `result` 的任务尚未结束；`watch` 未到终态就结束 |
+| 8 | `result` / `watch` / `wait` 遇到 `delivery_unknown` 或 `outcome_unknown`，控制回执为 `unknown`，或 `cancel` 直接返回 `unconfirmed` |
+| 10 | `result` 的任务尚未结束；`watch` / `wait` 在需要处理、超时或离线时提前返回 |
 
 ## 事件类型
 
@@ -186,7 +245,7 @@ xbridge cancel JOB_ID [--request-id R] [--attempt A] [--take-control --expect-ep
 | 任务 | `job.accepted` `job.opening` `job.held` `job.released` `job.completed` `job.failed` `job.cancelled` `job.rejected` `job.abandoned` `job.delivery_unknown` `job.outcome_unknown` |
 | 投递 | `attempt.created` `delivery.intent` `delivery.written` `delivery.acknowledged` `attempt.quiet` |
 | 引擎与会话 | `engine.attached` `engine.waiting_capacity` `session.opened` `session.reused` `session.open_unknown` `session.frozen` `session.unfrozen` |
-| 控制与观察 | `control.transferred` `observer.attached` `observer.detached` |
+| 控制与观察 | `control.transferred` `control.intent` `control.applied` `control.answered` `control.rejected` `control.unknown` `steer.written` `observer.attached` `observer.detached` |
 | 取消 | `cancel.requested` `cancel.sent` `cancel.deferred` `cancel.unconfirmed` `cancel.rejected` `cancel.native_error` |
 | 原生内容（ACP） | `message.delta` `thought` `tool.call` `tool.update` `plan` `native.user_echo` `native.notice` |
 | 原生内容（Codex） | `native.turn_started` `native.turn_id` `message.delta` `item.started` `item.completed` `plan` `native.status` `native.error` `native.foreign_turn` |

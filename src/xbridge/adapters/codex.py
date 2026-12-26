@@ -10,12 +10,13 @@ from __future__ import annotations
 import asyncio
 import os
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
 from ..errors import XBError
 from ..rpc import ConnectionLost, RpcError
-from ..util import dumps, truncate
+from ..util import dumps, new_id, truncate
 from .base import AttemptRuntime, Host, NativeTerminal, PendingRequest
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -61,7 +62,7 @@ SERVER_REQUESTS: dict[str, tuple[str, Any, Any]] = {
     "mcpServer/elicitation/request": ("elicitation", {"action": "decline"}, {"action": "cancel"}),
     "item/tool/requestUserInput": ("question", None, None),
 }
-NO_ANSWER_ERROR = {"code": -32000, "message": "XBridge has no channel to answer this request"}
+NO_ANSWER_ERROR = {"code": -32000, "message": "The input request was cancelled or is no longer active"}
 # 访问级别为 full 时对审批请求的放行应答；权限申请按请求原样授予（仅本轮）。表单与问答不在此列。
 ALLOW_ANSWERS: dict[str, Any] = {
     "item/commandExecution/requestApproval": {"decision": "accept"},
@@ -69,6 +70,59 @@ ALLOW_ANSWERS: dict[str, Any] = {
     "execCommandApproval": {"decision": "approved"},
     "applyPatchApproval": {"decision": "approved"},
 }
+
+
+def select_answer(items: Iterable[dict]) -> tuple[str | None, str | None]:
+    """仅未标注阶段的旧消息可按末条回复兼容。显式阶段以最终答复为准。"""
+    final = legacy = partial = None
+    for item in items:
+        text = item.get("text")
+        if item.get("type") != "agentMessage" or not isinstance(text, str) or not text.strip():
+            continue
+        phase = item.get("phase")
+        if phase == "commentary":
+            continue
+        if item.get("streaming"):
+            partial = text
+        elif phase == "final_answer":
+            final = text
+        elif phase is None:
+            legacy = text
+        else:
+            partial = text
+    if final:
+        return final, None
+    if partial:
+        return partial, "partial_answer"
+    return legacy, None
+
+
+def _question_fields(questions: Any) -> list[dict]:
+    # 原生协议要求一次回答整组。保密问题和缺少唯一标识的请求不通过通用问答转发。
+    if not isinstance(questions, list):
+        return []
+    fields = []
+    seen = set()
+    for q in questions:
+        if (not isinstance(q, dict) or q.get("isSecret") or not isinstance(q.get("id"), str)
+                or not q["id"] or q["id"] in seen or not isinstance(q.get("question"), str)):
+            return []
+        seen.add(q["id"])
+        raw = q.get("options")
+        if raw is not None and not isinstance(raw, list):
+            return []
+        options = []
+        for opt in raw or []:
+            if not isinstance(opt, dict) or not isinstance(opt.get("label"), str) or not opt["label"]:
+                return []
+            options.append({"id": opt["label"], "label": opt["label"], "description": opt.get("description")})
+        if len({o["id"] for o in options}) != len(options):
+            return []
+        fields.append({
+            "id": q["id"], "question": q["question"], "header": q.get("header"),
+            "options": options, "allow_text": not options or q.get("isOther") is True,
+        })
+    return fields
 
 
 def _mcp_result_text(item: dict[str, Any], limit: int) -> str | None:
@@ -276,7 +330,9 @@ class CodexHost(Host):
 
     async def _await_start(self, art: AttemptRuntime, fut) -> None:
         try:
-            res = await asyncio.wait_for(fut, float(self.svc.cfg["timeouts"]["open_session_s"]))
+            # 直接等回执，避免 Python 3.11 的 wait_for 多调度一轮，让后续通知抢先入队。
+            async with asyncio.timeout(float(self.svc.cfg["timeouts"]["open_session_s"])):
+                res = await fut
         except TimeoutError:
             if not art.done.done():
                 art.done.set_result(("lost", {"reason": "turn_start_timeout"}))
@@ -286,15 +342,15 @@ class CodexHost(Host):
         except RpcError as exc:
             self.svc.attempt_rejected(art, exc.to_dict())
             return
+        if art.done.done():
+            # 未绑定通知溢出等异常已结束本次观察，迟到回执不能改写结算结果。
+            return
         turn = (res or {}).get("turn") if isinstance(res, dict) else None
         turn_id = turn.get("id") if isinstance(turn, dict) else None
-        if not isinstance(turn_id, str) or not turn_id:
+        if not isinstance(turn_id, str) or not turn_id.strip():
             self.svc.attempt_anomaly(art, "turn_id_missing", {})
             return
         thread = art.native_session_id
-        if turn_id in self.known_turns[thread]:
-            self.svc.attempt_anomaly(art, "native_turn_reused", {"turn_id": turn_id})
-            return
         if art.observed_turn_id and art.observed_turn_id != turn_id:
             self.svc.attempt_anomaly(
                 art, "turn_id_mismatch", {"turn_id": turn_id, "observed_turn_id": art.observed_turn_id}
@@ -302,26 +358,33 @@ class CodexHost(Host):
             return
         art.native_turn_id = turn_id
         self.svc.attempt_acked(art, turn_id=turn_id)
+        if turn_id in self.known_turns[thread]:
+            # turn/start 确实返回了轮次，但并入旧轮后无法判定本次输入的独立结果。
+            self.svc.attempt_anomaly(art, "native_turn_reused", {"turn_id": turn_id})
+            return
         srt = self.sessions.get(thread)
         if srt and srt.active is art:
-            for method, params in art.pending_turn_events:
-                self.handle_session_message(srt, method, params)
+            for method, params, request_id in art.pending_turn_events:
+                if request_id is None:
+                    self.handle_session_message(srt, method, params)
+                else:
+                    self.on_request(request_id, method, params)
             art.pending_turn_events.clear()
         if art.cancel_deferred and not art.done.done():
             self.svc.deferred_cancel(art)
 
-    async def cancel(self, art: AttemptRuntime) -> bool:
-        for p in list(art.pending.values()):
-            await self.svc.resolve_pending(art, p, "cancel", by="cancel")
+    async def cancel(self, art: AttemptRuntime, before_write) -> bool:
         turn_id = art.native_turn_id or art.observed_turn_id
         if not turn_id:
             art.cancel_deferred = True
             return False
+        await self.cancel_pending(art, before_write)
         assert self.conn is not None
         await self.conn.request(
             "turn/interrupt",
             {"threadId": art.native_session_id, "turnId": turn_id},
             timeout=float(self.svc.cfg["timeouts"]["cancel_confirm_s"]),
+            before_write=before_write,
         )
         return True
 
@@ -341,8 +404,8 @@ class CodexHost(Host):
         for turn in (thread or {}).get("turns") or []:
             if isinstance(turn, dict) and turn.get("id") == art.native_turn_id:
                 items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
-                texts = [i.get("text") for i in items if i.get("type") == "agentMessage" and isinstance(i.get("text"), str)]
-                return {"status": turn.get("status"), "items": len(items), "text": texts[-1] if texts else None}
+                text, gap = select_answer(items)
+                return {"status": turn.get("status"), "items": len(items), "text": text, "gap": gap}
         return None
 
     # -- 入站消息 ---------------------------------------------------------
@@ -380,12 +443,15 @@ class CodexHost(Host):
                         and attempt["outcome"] in ("completed", "failed", "cancelled", "stopped")):
                     self.svc.late_activity(srt, method, {"turn_id": turn_id})
             return
+        if method in PROGRESS_METHODS and not art.native_turn_id and not isinstance(turn_id, str):
+            # 未绑定轮次时，只有线程 ID 的进展通知不能证明本次输入已被接收。
+            return
         if isinstance(turn_id, str):
             expected = art.native_turn_id or art.observed_turn_id
             if expected is None:
                 # 桌面或原生队列也会发事件。先等 turn/start 回执，不能把首个事件认作自己的轮次。
                 if art.intent and len(art.pending_turn_events) < 256:
-                    art.pending_turn_events.append((method, params))
+                    art.pending_turn_events.append((method, params, None))
                 elif art.intent and not art.done.done():
                     self.svc.attempt_anomaly(art, "unbound_turn_events", {})
                 return
@@ -398,7 +464,9 @@ class CodexHost(Host):
         elif method == "item/agentMessage/delta":
             item_id = str(params.get("itemId"))
             delta = params.get("delta") if isinstance(params.get("delta"), str) else ""
-            art.messages[item_id] = art.messages.get(item_id, "") + delta
+            message = art.messages.setdefault(item_id, {"type": "agentMessage", "text": "", "streaming": True})
+            if message.get("streaming"):
+                message["text"] += delta
             self.svc.attempt_event(art, "message.delta", {"item_id": item_id, "text": delta}, progress=True)
         elif method in ("item/started", "item/completed"):
             item = params.get("item") if isinstance(params.get("item"), dict) else {}
@@ -406,8 +474,8 @@ class CodexHost(Host):
                 art.observed_turn_id = turn_id
             summary = self._item_summary(item, limit, completed=method == "item/completed")
             itype = item.get("type")
-            if itype == "agentMessage" and method == "item/completed" and isinstance(item.get("text"), str):
-                art.messages[str(item.get("id"))] = item["text"]
+            if itype == "agentMessage":
+                self._record_message(art, item, completed=method == "item/completed")
             if itype in TOOL_TYPES:
                 tool = art.tools.setdefault(str(item.get("id")), {"id": item.get("id"), "kind": itype})
                 tool["title"] = summary.get("command") or summary.get("tool") or summary.get("query") or itype
@@ -427,8 +495,15 @@ class CodexHost(Host):
                 art, "native.error", {"message": err.get("message"), "will_retry": params.get("willRetry")}
             )
         elif method == "serverRequest/resolved":
-            key = f"{self.connection_id}:{dumps(params.get('requestId'))}"
-            self.svc.pending_resolved_by_native(art, key)
+            # 此通知没有 turnId。原生端可能在 turn/start 回执前就已处理暂存的请求。
+            request_id = params.get("requestId")
+            if request_id is None:
+                return
+            if art.pending_turn_events:
+                art.pending_turn_events[:] = [event for event in art.pending_turn_events if event[2] != request_id]
+            for p in list(art.pending.values()):
+                if p.rpc_id == request_id:
+                    self.svc.resolve_pending(art, p, "resolved_by_engine", by="engine")
         elif method == "turn/completed" and turn is not None:
             if not turn_id or not thread:
                 return
@@ -436,8 +511,8 @@ class CodexHost(Host):
             status = TURN_STATUS.get(str(turn.get("status")), "stopped")
             items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
             for i in items:
-                if i.get("type") == "agentMessage" and isinstance(i.get("text"), str):
-                    art.messages[str(i.get("id"))] = i["text"]
+                if i.get("type") == "agentMessage":
+                    self._record_message(art, i, completed=True)
             err = turn.get("error") if isinstance(turn.get("error"), dict) else None
             self.svc.attempt_terminal(
                 art,
@@ -453,11 +528,20 @@ class CodexHost(Host):
             self.svc.attempt_event(art, "native.status", {"status": status.get("type"), "flags": status.get("activeFlags")})
 
     @staticmethod
+    def _record_message(art: AttemptRuntime, item: dict, *, completed: bool) -> None:
+        message = art.messages.setdefault(str(item.get("id")), {"type": "agentMessage", "text": "", "streaming": True})
+        if item.get("phase") is not None:
+            message["phase"] = item["phase"]
+        if completed and isinstance(item.get("text"), str):
+            message.update(text=item["text"], streaming=False)
+
+    @staticmethod
     def _item_summary(item: dict[str, Any], limit: int, *, completed: bool) -> dict[str, Any]:
         itype = item.get("type")
         out: dict[str, Any] = {"id": item.get("id"), "type": itype}
         if itype == "agentMessage" and completed:
             out["text"] = item.get("text")
+            out["phase"] = item.get("phase")
         elif itype == "commandExecution":
             out.update(command=truncate(item.get("command"), 300), status=item.get("status"), exit_code=item.get("exitCode"))
         elif itype == "fileChange":
@@ -482,6 +566,13 @@ class CodexHost(Host):
             self.respond_soon(rpc_id, error={"code": -32601, "message": f"XBridge does not provide {method}"})
             self.svc.unsupported_request(srt, method)
             return
+        art = srt.active if srt is not None else None
+        target = params.get("turnId")
+        if (target and art and art.host is self and art.intent and not art.native_turn_id
+                and not art.done.done() and len(art.pending_turn_events) < 256):
+            # 问题也可能早于 turn/start 回执到达。按原顺序暂存，确认所属轮次后才可回答。
+            art.pending_turn_events.append((method, params, rpc_id))
+            return
         kind, on_reject, on_cancel = spec
 
         def build(decision: str) -> tuple[str, Any] | None:
@@ -503,17 +594,18 @@ class CodexHost(Host):
         elif method == "item/fileChange/requestApproval":
             summary["reason"] = truncate(params.get("reason"), 300)
         elif method == "item/tool/requestUserInput":
-            summary["questions"] = len(params.get("questions") or [])
+            questions = params.get("questions")
+            summary["questions"] = len(questions) if isinstance(questions, list) else 0
+            summary["fields"] = _question_fields(questions)
+            summary["answerable"] = bool(summary["fields"])
         pending = PendingRequest(
-            key=f"{self.connection_id}:{dumps(rpc_id)}",
+            key=new_id("ask") if kind == "question" else f"{self.connection_id}:{dumps(rpc_id)}",
             rpc_id=rpc_id,
             method=method,
             kind=kind,
             summary=summary,
             build=build,
         )
-        art = srt.active if srt is not None else None
-        target = params.get("turnId")
         if (art is None or art.finalized or art.done.done() or art.host is not self
                 or (target and target != art.native_turn_id)):
             kind_, payload = build("cancel") or ("error", NO_ANSWER_ERROR)

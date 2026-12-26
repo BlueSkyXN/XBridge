@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .. import __version__
 from ..errors import XBError
 from ..rpc import ConnectionLost, RpcError
-from ..util import dumps, truncate
+from ..util import dumps, new_id, truncate
 from .base import AttemptRuntime, Host, NativeTerminal, PendingRequest
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -29,6 +29,7 @@ STOP_STATUS = {"end_turn": "completed", "cancelled": "cancelled"}
 AUTH_REQUIRED = -32000
 QUESTION_TOOL_PREFIX = "interaction_"
 SESSION_NOT_FOUND = -32002
+AGY_NO_MODEL = "⚠ failed to construct executor: plan model not specified; you must specify a valid model"
 
 
 def _content_text(content: Any) -> str | None:
@@ -52,6 +53,41 @@ def _tool_content_text(items: Any, limit: int) -> str | None:
     return truncate("".join(parts), limit)
 
 
+def _form_fields(schema: Any) -> list[dict]:
+    """只转发 AGY ask_question 的固定单选题，不接受任意表单或自由填写的“其他”项。"""
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        return []
+    props = schema.get("properties")
+    required = schema.get("required", [])
+    if (not isinstance(props, dict) or not isinstance(required, list)
+            or not all(isinstance(key, str) and key in props for key in required)):
+        return []
+    fields = []
+    for key, prop in props.items():
+        if not isinstance(key, str) or not key or not isinstance(prop, dict) or prop.get("type") != "string":
+            return []
+        if key.endswith("_other") and key[:-6] in props and key not in required and "oneOf" not in prop:
+            continue
+        choices = prop.get("oneOf")
+        title = prop.get("title")
+        if (not isinstance(title, str) or not title.strip() or not isinstance(choices, list) or not choices
+                or set(prop) - {"type", "title", "description", "oneOf"}):
+            return []
+        options = []
+        seen = set()
+        for choice in choices:
+            if not isinstance(choice, dict):
+                return []
+            value, label = choice.get("const"), choice.get("title")
+            if (not isinstance(value, str) or not value.strip() or value in seen
+                    or not isinstance(label, str) or not label.strip()):
+                return []
+            seen.add(value)
+            options.append({"id": value, "label": label})
+        fields.append({"id": key, "question": title, "options": options, "allow_text": False})
+    return fields
+
+
 class AcpHost(Host):
     protocol = "acp"
     jsonrpc_field = True
@@ -67,7 +103,10 @@ class AcpHost(Host):
         timeout = float(self.svc.cfg["timeouts"]["initialize_s"])
         params = {
             "protocolVersion": 1,
-            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientCapabilities": {
+                "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False,
+                "elicitation": {"form": {}},
+            },
             "clientInfo": {"name": "xbridge", "title": "XBridge", "version": __version__},
         }
         try:
@@ -139,13 +178,14 @@ class AcpHost(Host):
             info["models"] = [m.get("modelId") for m in models.get("availableModels", []) if isinstance(m, dict)]
         return info
 
-    async def _select_model(self, sid: str, info: dict, model: str | None) -> None:
+    async def _select_model(self, sid: str, info: dict, model: str | None, *, resume: bool = False) -> None:
         if not model or info.get("model") == model:
             return
-        if model not in info.get("models", []):
+        # 部分服务恢复时省略模型列表。重用已绑定的模型 ID，必须等 set_model 成功才可派送。
+        if (not resume or "models" in info) and model not in info.get("models", []):
             raise XBError("invalid_argument", f"the ACP session did not offer model {model!r}",
                           details={"models": info.get("models", [])})
-        await self._req("session/set_model", {"sessionId": sid, "modelId": model})
+        await self._req("session/set_model", {"sessionId": sid, "modelId": model}, resume=resume)
         info["model"] = model
 
     # -- 会话 -----------------------------------------------------------
@@ -224,7 +264,7 @@ class AcpHost(Host):
             info["resume_fallback"] = fallback
         try:
             await self._apply_mode(native_id, info, resume=True)
-            await self._select_model(native_id, info, job.get("model"))
+            await self._select_model(native_id, info, job.get("model"), resume=True)
         except XBError:
             self.unregister(native_id)
             raise
@@ -269,6 +309,18 @@ class AcpHost(Host):
         else:
             stop = res.get("stopReason") if isinstance(res, dict) else None
             term = NativeTerminal(status=STOP_STATUS.get(stop, "stopped"), stop_reason=stop)
+            # AGY 1.6.4 无法取得模型时仍回 end_turn。只识别无用量、无工具的完整原生诊断，
+            # 避免把正常回答中引用的错误信息当成执行失败。原始片段仍保留在 message.delta。
+            if (self.engine == "agy" and stop == "end_turn" and art.prompt_count == 1
+                    and "usage" not in res and not art.tools and "".join(art.text_parts).strip() == AGY_NO_MODEL):
+                art.text_parts.clear()
+                term = NativeTerminal(
+                    status="failed", stop_reason=stop,
+                    error=XBError(
+                        "engine_unavailable", "AGY 未能选定可用模型，任务未执行。",
+                        stage="execution", next_step="在相同启动环境下运行 agy models，检查登录、网络和可用模型。",
+                    ).to_dict(),
+                )
         art.prompt_results[rid] = term
         if rid != art.rpc_id:
             self.svc.attempt_event(art, "steer.response", {"rpc_id": rid, "status": term.status})
@@ -277,11 +329,10 @@ class AcpHost(Host):
             terminal = next((t for t in art.prompt_results.values() if t.status != "completed"), term)
             self.svc.attempt_terminal(art, terminal)
 
-    async def cancel(self, art: AttemptRuntime) -> bool:
-        for p in list(art.pending.values()):
-            await self.svc.resolve_pending(art, p, "cancel", by="cancel")
+    async def cancel(self, art: AttemptRuntime, before_write) -> bool:
+        await self.cancel_pending(art, before_write)
         assert self.conn is not None
-        await self.conn.notify("session/cancel", {"sessionId": art.native_session_id})
+        await self.conn.notify("session/cancel", {"sessionId": art.native_session_id}, before_write=before_write)
         return True
 
     # -- 入站消息 ---------------------------------------------------------
@@ -324,6 +375,14 @@ class AcpHost(Host):
                 tool["title"] = data["title"]
             if data.get("content") is not None:
                 tool["content"] = data["content"]
+        if kind in ("tool_call", "tool_call_update"):
+            tool = art.tools[str(data.get("id"))]
+            if isinstance(upd.get("name"), str):
+                tool["name"] = upd["name"]
+            if tool["status"] not in ("pending", "in_progress"):
+                for request in list(art.pending.values()):
+                    if request.method == "elicitation/create" and request.summary["tool_id"] == tool["id"]:
+                        self.svc.resolve_pending(art, request, "resolved_by_engine", by="engine")
         self.svc.attempt_event(art, ev_kind, data, progress=kind in PROGRESS)
         if kind in ("tool_call", "tool_call_update"):
             self.svc.tools_changed(art)
@@ -365,6 +424,9 @@ class AcpHost(Host):
         return ("history.notice" if replay else "native.notice"), {"update": kind}
 
     def on_request(self, rpc_id: Any, method: str, params: dict[str, Any]) -> None:
+        if method == "elicitation/create":
+            self._form_request(rpc_id, params)
+            return
         if method == "session/request_permission":
             self._permission_request(rpc_id, params)
             return
@@ -374,6 +436,33 @@ class AcpHost(Host):
         sid = params.get("sessionId")
         srt = self.sessions.get(sid) if isinstance(sid, str) else None
         self.svc.unsupported_request(srt, method)
+
+    def _form_request(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        if params.get("mode") != "form":
+            self.respond_soon(rpc_id, error={"code": -32602, "message": "Only form elicitation is supported"})
+            return
+        sid, tid = params.get("sessionId"), params.get("toolCallId")
+        srt = self.sessions.get(sid) if isinstance(sid, str) else None
+        art = srt.active if srt else None
+        if art is None or art.finalized or art.done.done() or art.host is not self:
+            self.respond_soon(rpc_id, result={"action": "cancel"})
+            return
+        tool = art.tools.get(tid) if isinstance(tid, str) and tid else None
+        question = bool(tool and tool.get("name") == "ask_question" and tool["status"] in ("pending", "in_progress"))
+        fields = _form_fields(params.get("requestedSchema")) if question else []
+
+        def build(decision: str) -> tuple[str, Any] | None:
+            if decision == "cancel":
+                return "result", {"action": "cancel"}
+            if decision == "reject" and not question:
+                return "result", {"action": "decline"}
+            return None
+
+        self.svc.native_request(art, PendingRequest(
+            key=new_id("ask"), rpc_id=rpc_id, method="elicitation/create",
+            kind="question" if question else "elicitation",
+            summary={"tool_id": tid, "answerable": bool(fields), "fields": fields}, build=build,
+        ))
 
     def _permission_request(self, rpc_id: Any, params: dict[str, Any]) -> None:
         sid = params.get("sessionId")
@@ -389,6 +478,15 @@ class AcpHost(Host):
             "tool": {"id": tool.get("toolCallId"), "title": tool.get("title"), "kind": tool.get("kind")},
             "options": [{"id": o.get("optionId"), "name": o.get("name"), "kind": o.get("kind")} for o in options],
         }
+        if kind == "question":
+            choices = [
+                {"id": o["optionId"], "label": o.get("name") or o["optionId"]}
+                for o in options if isinstance(o.get("optionId"), str) and o["optionId"]
+            ]
+            summary["answerable"] = bool(choices) and len({o["id"] for o in choices}) == len(options)
+            summary["fields"] = [
+                {"id": tool_id, "question": tool.get("title"), "options": choices, "allow_text": False}
+            ]
 
         def build(decision: str) -> tuple[str, Any] | None:
             if decision == "cancel":
@@ -407,14 +505,14 @@ class AcpHost(Host):
             return None
 
         pending = PendingRequest(
-            key=f"{self.connection_id}:{dumps(rpc_id)}",
+            key=new_id("ask") if kind == "question" else f"{self.connection_id}:{dumps(rpc_id)}",
             rpc_id=rpc_id,
             method="session/request_permission",
             kind=kind,
             summary=summary,
             build=build,
         )
-        if art is None or art.finalized or art.host is not self:
+        if art is None or art.finalized or art.done.done() or art.host is not self:
             self.respond_soon(rpc_id, result={"outcome": {"outcome": "cancelled"}})
             if srt is not None:
                 self.svc.late_activity(srt, "request_permission", summary)

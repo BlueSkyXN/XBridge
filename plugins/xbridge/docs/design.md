@@ -1,18 +1,19 @@
 # XBridge 会话控制与桌面协同
 
-XBridge 是同一 macOS 用户下的本地服务，替短时调用端（CLI、Skill、日后的 MCP）持有 AGY 和 Codex 的原生 stdio 连接。调用端提交任务后可以随时退出；任务在服务里继续执行，另一个调用端之后可以按游标接回、读取结果，或在取得控制权后取消。
+XBridge 是同一 macOS 用户下的本地服务。主控端 A 通过 CLI 提交任务，服务持有被控端 B 的原生 stdio 连接。主控端退出后，任务在服务里继续执行。另一个调用端可以按游标接回、读取结果，或在取得控制权后取消。
 
 本文描述当前代码实现的设计。命令和 JSON 字段见 [contract.md](contract.md)。
 
 ## 1. 边界
 
-| 范围 | 首版做法 |
+| 范围 | 当前实现 |
 |---|---|
-| 原生接口 | AGY 走 ACP v1，Codex 直接执行走 App Server 稳定 API。原生队列在独立的观察连接上启用实验能力 |
+| 主控端 A | Claude Code 和 Codex 插件通过 Skill 调用随包 CLI，其他本机程序也可直接调用 CLI |
+| 被控端 B | AGY 走 ACP v1，Codex 直接执行走 App Server 稳定 API。Codex 原生队列在独立的观察连接上启用实验能力 |
 | 推理与凭据 | 引擎按当前账号和配置与模型服务通信。XBridge 通过 stdio 交付任务，原生客户端负责认证 |
 | 会话来源 | 管理本服务创建、分支或显式指定的原生会话。桌面保留当前轮次的写权，XBridge 只向原生队列提交后续输入 |
 | 访问边界 | `--access full`（默认）：引擎按完整权限运行，可写文件、执行命令；`--access read-only`：写入被阻断（实测：Codex 沙箱拒绝，AGY 的权限请求被挂起或拒绝），读取不受限。两档都不代答用户问题 |
-| 后置 | 接管外部正在执行的轮次、Shared Server、Remote Control、跨机恢复、动态审批、LaunchAgent |
+| 未提供 | Claude Code 或 ZCode 被控端、MCP 服务、接管外部正在执行的轮次、Shared Server、Remote Control、跨机恢复、动态审批、LaunchAgent |
 
 ## 2. 进程与所有权
 
@@ -36,12 +37,12 @@ XBridge 是同一 macOS 用户下的本地服务，替短时调用端（CLI、Sk
 |---|---|---|
 | 语言与依赖 | Python ≥ 3.11，仅标准库（asyncio、sqlite3、Unix Socket、subprocess） | 交接文档首选，不引入长期依赖 |
 | 状态目录 | `$XBRIDGE_HOME`，默认 `~/.xbridge`：`xbridge.sock`、`xbridge.db`、`service.lock`、`logs/`、`config.json` | 路径短、无空格，满足 macOS Socket 路径长度限制 |
-| 服务启动 | `submit`、`cancel`、`doctor --handshake` 按需拉起；`status`、`watch`、`result` 不拉起服务，服务不在时直接只读 SQLite。旧服务仍在退出（持有单实例锁）时，等锁释放后再拉起；`service stop` 等服务完全退出后才返回 | 查看历史不应触发恢复或派送；停止后立即提交不会撞上正在退出的旧服务 |
+| 服务启动 | `submit`、`cancel`、`doctor --handshake` 按需拉起；`status`、`wait`、`watch`、`result` 不拉起服务，服务不在时直接只读 SQLite。旧服务仍在退出（持有单实例锁）时，等锁释放后再拉起；`service stop` 等服务完全退出后才返回 | 查看历史不应触发恢复或派送；停止后立即提交不会撞上正在退出的旧服务 |
 | 空闲退出 | 会话空闲 `session_release_s` 后释放原生会话；进程无会话时关闭；全部空闲 `service_exit_s` 后服务退出 | 各条件同时满足才回收，不单凭计时 |
 | 调用端身份 | `--client-id` 或 `$XBRIDGE_CLIENT_ID`，默认 `local-user` | 请求去重和控制权都按这个身份划分 |
-| 控制权转交 | 修改型请求（`submit --resume`、`cancel`）附带 `--take-control --expect-epoch N`，做原子 CAS | 不新增第七个命令；`watch` 永不转交 |
+| 控制权转交 | 修改型请求附带 `--take-control --expect-epoch N`，按当前代次原子转交 | `wait`、`watch` 等只读操作不转交控制权 |
 | 同会话排队 | 每个会话一个持久 FIFO 队列，一次只派一条，可显式调序 | 桌面协同只交出队首，其余任务仍由服务持有 |
-| 进程组织 | 两个引擎默认 `process_mode: per_session`（每会话一个原生进程）；可配置为 `shared`（同档案共用一个进程） | AGY 方案 A/B 都能用配置表达，取舍留给 B 组实测 |
+| 进程组织 | 默认 `process_mode: per_session`，可配置为 `shared`。ACP 同会话的后续独立任务换用专属连接并恢复原生会话 | 防止仅带会话 ID 的旧消息串入下一轮 |
 | 原生进程上限 | `limits.max_engine_processes`，默认 4。新会话需要新进程且已达上限时，先提前释放最久未用的空闲会话（之后可冷恢复，关闭原因记为 `capacity:…`）；没有可释放的就停在 `opening` 等待，并记录 `engine.waiting_capacity`，等待中可撤回 | 实测每个空闲进程常驻约 130–240 MB；没有隔离证据时限制并发 |
 | Codex 线程参数 | `approvalPolicy: never`；`sandbox` 按访问级别取 `sandbox_by_access`（full → `danger-full-access`，read-only → `read-only`）；建线程和恢复后核对引擎回报的实际值，不一致就拒绝派送 | 不依赖用户全局配置；无人值守时不产生审批 |
 | AGY 权限请求 | full：XBridge 自动选“允许一次”（不选 allow_always，避免把规则写进用户设置），记录 `permission.auto_allowed`；read-only：进程按 `args_by_access` 加 `--sandbox` 启动，权限请求按 `policy.permission` 挂起或拒绝 | 实测 AGY 1.5.30 不带 `--sandbox` 时写文件和终端命令不发权限请求，read-only 必须带它 |
@@ -99,11 +100,13 @@ queued ─▶ opening ─▶ dispatching ─▶ running ⇄ waiting_permission �
 1. **受理**（一个 SQLite 事务）：按 `(client_id, request_id)` 去重，摘要覆盖全部原始字段，任何字段变化都报 `request_conflict`；然后校验控制权，写入任务和 `job.accepted`、命令回执。原生 IO 发生在事务之外。
 2. **出队**：会话未冻结、队首任务未暂停、控制代次与提交时一致、没有待处理的取消请求。
 3. **打开会话**。没有原生 ID 时新建（`session/new` / `thread/start`），拿到 ID 立刻落盘。有 ID 时，ACP 优先 `session/resume`，否则 `session/load`。Codex 直接执行走 `thread/resume`，桌面协同走只读核对。恢复失败时保留原会话绑定。
-4. **写前复核**：在连接写锁内、真正写入前同步执行，再核一次控制代次和取消状态，然后落盘 `delivery.intent`。复核失败则任务按“未发送”结算。
+4. **写前复核**：在连接写锁内、真正写入前同步执行，再核一次控制代次和取消状态。交接任务还要确认来源仍已完成、结果完整且有正文。通过后落盘 `delivery.intent`。来源降级时拒绝交接，目标引擎不会收到该次输入。
 5. **写入后**：落盘 `delivery.written`，持续消费事件直到原生终态；写不进去或连接中断时进入未知状态。
-6. **结算**：ACP 若仍有未结束的工具调用，等待它们结束（`settle_s`），超时则记为缺口。Codex 完成但没有可见文本时，用 `thread/read` 读回该轮条目（来源记为 `reconcile`，不会再次触发模型）。结果、任务终态和终态事件在同一事务中写入。
+6. **结算**：ACP 若仍有未结束的工具调用，等待它们结束（`settle_s`），超时则记为缺口。Codex 直接执行完成但缺少最终答复时，用 `thread/read` 读回该轮条目。实时和历史均优先取 `final_answer`，排除 `commentary`，阶段性回答保留为部分结果。结果、任务终态和终态事件在同一事务中写入。
 
-ACP 会话在两条 prompt 之间有一个短暂的派送间隔（`acp_next_prompt_guard_s`，默认 0.5 秒），用来暴露上一轮提前结束后才到达的更新。它只影响派送时机，不参与结算判断。结算之后若同一会话又出现进展更新，记录 `native.late_activity` 并冻结会话。
+ACP 会话在两个独立任务之间保留短暂间隔（`acp_next_prompt_guard_s`，默认 0.5 秒）。若上一轮结算后仍收到进展，记录 `native.late_activity` 并冻结会话。下一轮派送前释放旧连接上的会话，换一条连接按原 ID 恢复。旧进程无法向新任务写入更新，代价是续聊多一次引擎启动。恢复失败时不另开会话。同一任务内的插话和回答继续使用原连接。
+
+首次认领原生线程若始终未打开、未派送且所有尝试均已失败，允许控制者用 `--native-session` 纠正目录并重新核验。已验证的绑定保持不变。分支或交接没有建立原生会话即告失败或被撤回时，新提交和已经排队的续聊均拒绝派送。
 
 ### 插话、分支与交接
 
@@ -111,16 +114,20 @@ ACP 会话在两条 prompt 之间有一个短暂的派送间隔（`acp_next_prom
 
 原生分支使用 Codex 的 `thread/fork` 或 AGY 声明支持的 `session/fork`。Codex 指定原任务的最后一轮，AGY 只接受当前会话末端。另一种方式是交接：在目标引擎新建会话，把选中任务的最终可见输出封装成参考资料，记录父任务，不复制消息历史、工具日志或隐藏推理。
 
+原生分支在创建时取得历史，交接会话在收到首条输入时才取得资料。服务按 `branch` 找到创建会话的任务，在受理续聊和出队时检查来源。即使原生 ID 已分配，交接后的续聊也须等首次输入有 `acknowledged` 证据。原任务因结果未知被冻结时，放弃只解除冻结，原来的投递记录仍决定后续任务能否执行。
+
 ## 6. 控制权
 
 - 每个会话记录 `controller_id` 和单调递增的 `controller_epoch`；新会话的提交者以 epoch 1 成为控制者。
+- Codex 内置 `questions` 和 `default` 使用同一组原生线程。按原生 ID 认领时同时检查这两个档案，已绑定的线程沿用原档案、控制者和访问级别。用户自定义的档案仍按各自的配置查找。
 - 非控制者的修改型请求会被拒绝：曾经持有过控制权的报 `stale_controller`，从未持有过的报 `not_controller`。读操作不检查也不改变控制权。
 - `--take-control --expect-epoch N` 在受理事务里做 CAS。成功后：旧代次排队中的任务转为 `rejected`；旧代次已受理、尚未写出的取消转为 `rejected_stale`；每个未结束任务追加 `control.transferred`。
-- 写管道前还会再核一次（见第 5 节第 4 步）。已经写出的动作不能通过转交控制权撤回。
+- 写管道前还会再核一次（见第 5 节第 4 步）。等待原生轮次 ID 的取消也走同一条检查路径。已经写出的动作不能通过转交控制权撤回。
 - 服务重启不会提升 epoch。重启前已受理、未发出的动作进入 `hold`，需要调用端重新确认。服务空闲 `service_exit_s` 后会自动退出、下次调用再拉起，重启是常态；若重启即提升 epoch，调用端每次隔一段时间回来都得先取得控制权。
 
 ## 7. 事件与观察
 
+- `wait` 在服务内订阅状态变化，注册后读取一组任务的状态。任务结束、出现问题、暂停、冻结或取消未确认时重新判断。超时按总时长计算，调用端断开会移除等待，不影响任务。离线时只读取已保存的状态。
 - 每个任务有独立的事件序号，跨尝试单调递增，从 1 开始。事件先在事务中落盘，提交后再广播。
 - 事件的 `source` 字段：`service`（XBridge 自身）、`live`（原生实时）、`replay`（`session/load` 回放的历史）、`reconcile`（事后读回）。
 - `watch --after N`：先注册观察者，再从 SQLite 回放 `seq > N` 的事件，然后转入实时；按序号去重，衔接处不漏事件。每行标注 `delivery: backlog | live`。
@@ -141,7 +148,15 @@ ACP 会话在两条 prompt 之间有一个短暂的派送间隔（`acp_next_prom
 | 释放 | 引擎声明 `close` 能力时用 `session/close` | `thread/unsubscribe` |
 | 不支持的反向请求 | `fs/*`、`terminal/*` 等回 -32601 | `item/tool/call`、`account/chatgptAuthTokens/refresh` 等回 -32601 |
 
-权限与问答：`full` 访问下工具权限自动批准一次（见第 3 节）。`read-only` 访问下，`policy.permission = hold`（默认）时，请求挂起，任务进入 `waiting_permission`；超过 `permission_timeout_s` 后由 XBridge 发起取消。`reject` 策略只对工具权限选择拒绝项（ACP 选 `reject_once`/`reject_always`，Codex 回 `decline`）。问答类请求在任何策略下都不作答：Codex 的 `item/tool/requestUserInput`，以及 AGY 用 `session/request_permission` 发出、`toolCallId` 以 `interaction_` 开头的固定选项问题（这类请求的选项是答案，不是审批）。审批被拒后若只有空回复，结果记为缺口，不算完整交付。
+工具审批按访问级别处理。`full` 下自动批准一次（见第 3 节）。`read-only` 下，`policy.permission = hold`（默认）时挂起，`reject` 时选择拒绝项。审批被拒后若只有空回复，结果记为缺口。
+
+业务问题不自动作答。Codex 通过 `item/tool/requestUserInput` 提问。AGY 连接在握手时声明 `elicitation.form`，只接收本轮 `ask_question` 对应的 `elicitation/create` 固定单选题，按原始选项 ID 回答。旧版 AGY 通过 `session/request_permission` 发出、`toolCallId` 以 `interaction_` 开头的固定选项问题仍可用。
+
+Codex 的问题可能早于 `turn/start` 回执到达。服务先暂存请求，确认所属轮次后再交给主控端。若先收到 `serverRequest/resolved`，按线程和请求 ID 移除对应请求。
+
+服务为每次提问分配独立的 `key`。控制者用 `--respond` 回答时，在写锁内校验当前任务、代次和问题，再按原 RPC ID 回复。工具审批、通用表单和保密问题不走此入口。原生请求挂起时任务进入 `waiting_permission`，超过 `permission_timeout_s` 后服务发起取消。
+
+直接执行的任务进入取消流程后，问题暂不可答，工具请求也不再自动批准。尚未写出的取消仍受控制代次约束。取消已发出或未获确认时，迟到的反向请求按各自协议结束，不重复发送任务中断。最终取消状态以引擎返回的终态为准。
 
 ## 9. 崩溃与恢复
 
