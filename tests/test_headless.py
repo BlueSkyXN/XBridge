@@ -601,6 +601,80 @@ class CancellationAndInput(XBTestCase):
         self.assertFalse(x.controls("codex", "turn/interrupt"))
 
 
+class CodexPermissionRecovery(XBTestCase):
+    autostart = False
+    config = {"policy": {"permission": "reject"}}
+
+    def recover(self, job):
+        x = self.x
+        self.assertEqual(x.service.wait(8), 86)
+        x.start_service()
+        unknown = x.status(job)
+        self.assertEqual(unknown["state"], "outcome_unknown")
+        self.assertEqual(x.cli("submit", "codex", "--reconcile", job, "--json").data["effect"], "reconciling")
+        done = x.wait_state(job, {"completed"})
+        self.assertEqual(done["attempt_id"], unknown["attempt_id"])
+        self.assertFalse(done["pending_requests"])
+        result = x.result(job)
+        self.assertEqual(result["evidence"]["source"], "reconcile")
+        return result
+
+    def test_cancelled_question_and_normal_followups_keep_their_own_outcomes(self):
+        x = self.x
+        previous = None
+        for mode in ("cancel", "answer", "late_cancel"):
+            with self.subTest(mode=mode):
+                x.stop_service()
+                x.start_service("crash_before_terminal_commit")
+                gate = x.gate(mode)
+                prompt = x.script({"ignore_cancel": True}, {"question": {}}, {"wait_gate": str(gate)}, {"say": mode})
+                j = x.job("codex", prompt, extra=("--resume", previous) if previous else ())
+                pending = x.wait_state(j, {"waiting_permission"})
+                if previous:
+                    self.assertEqual(pending["native_session_id"], x.status(previous)["native_session_id"])
+                previous = j
+                key = pending["pending_requests"][0]["key"]
+                if mode != "cancel":
+                    reply = x.cli("submit", "codex", "--respond", j, "--question-key", key, "--prompt", "blue", "--json")
+                    self.assertEqual(reply.data["effect"], "answered")
+                if mode != "answer":
+                    self.assertEqual(x.cli("cancel", j, "--json").data["effect"], "requested")
+                    x.wait_event(j, "cancel.sent")
+                decision = x.wait_event(j, "permission.resolved")["data"]
+                self.assertEqual(decision["outcome"], "cancel" if mode == "cancel" else "answered")
+                x.release(gate, "go")
+                result = self.recover(j)
+                self.assertEqual(result["cancel"], "none" if mode == "answer" else "too_late")
+                self.assertEqual(result["text"], mode)
+                if mode == "cancel":
+                    self.assertEqual(result["completeness"], "partial")
+                    self.assertEqual(result["gaps"], ["permission_refused_during_turn"])
+                    self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+                    self.assertEqual(x.business("agy"), [])
+                else:
+                    self.assertEqual(result["completeness"], "complete")
+                    target = x.job("agy", "check", extra=("--handoff", j))
+                    x.wait_state(target, {"completed"})
+                    self.assertEqual(json.loads(x.business("agy")[-1]["text"].splitlines()[1]), {"result": mode})
+                request = x.wait_event(j, "permission.requested")["data"]
+                self.assertEqual(result["permissions"], [{**request, **decision}])
+                self.assertEqual(len([e for e in x.events(j) if e["kind"] == "permission.resolved"]), 1)
+        self.assertEqual(len(x.business("codex")), 3)
+        self.assertEqual(len(x.business("agy")), 2)
+        self.assertEqual(len(x.controls("codex", "item/tool/requestUserInput:answer")), 3)
+
+    def test_reconcile_preserves_automatic_permission_decisions(self):
+        x = self.x
+        for access, outcome in (("read-only", "rejected"), ("full", "allowed")):
+            with self.subTest(access=access):
+                x.stop_service()
+                x.start_service("crash_before_terminal_commit")
+                j = x.job("codex", x.script({"permission": {}}, {"say": "done"}), extra=("--access", access))
+                result = self.recover(j)
+                self.assertEqual(result["completeness"], "partial" if outcome == "rejected" else "complete")
+                self.assertEqual(result["permissions"], [x.wait_event(j, "permission.auto_" + outcome)["data"]])
+
+
 class HandoffDelivery(XBTestCase):
     autostart = False
 

@@ -475,6 +475,28 @@ class Store:
             r["data"] = _loads(r["data"])
         return rows
 
+    def permissions_for_attempt(self, job_id: str, attempt_id: str) -> list[dict[str, Any]]:
+        """按原顺序还原本次尝试的问答和审批记录，不重新发起请求。"""
+        rows = self.db.execute(
+            "SELECT kind, data FROM events WHERE job_id=? AND attempt_id=?"
+            " AND kind IN ('permission.requested','permission.resolved','permission.auto_allowed','permission.auto_rejected')"
+            " ORDER BY seq",
+            (job_id, attempt_id),
+        )
+        records = []
+        pending = {}
+        for kind, raw in rows:
+            data = _loads(raw)
+            if kind == "permission.resolved":
+                request = pending.pop(data.get("key"), None)
+                if request is not None:
+                    request.update(data)
+            else:
+                records.append(data)
+                if kind == "permission.requested":
+                    pending[data["key"]] = data
+        return records
+
     # -- 结果 -----------------------------------------------------------
     def upsert_result(self, job_id: str, **fields: Any) -> None:
         fields["updated_at"] = now_iso()

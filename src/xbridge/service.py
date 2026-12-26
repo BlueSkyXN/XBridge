@@ -1655,6 +1655,8 @@ class Service(JobControls):
                              acked=bool(att["acked_at"]), native_turn_id=att["native_turn_id"],
                              client_message_id=job["client_message_id"], queued_submission_id=job["queued_submission_id"],
                              rpc_id=loads_or(att["rpc_id"], None))
+        # 原生历史只有轮次结果，不能从 too_late 推断本地是否取消过问答或审批。
+        art.permissions = self.store.permissions_for_attempt(jid, art.attempt_id)
         art.last_native_mono = time.monotonic()
         srt.active = art
         srt.last_job_id = jid

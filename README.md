@@ -192,7 +192,7 @@ Claude Code 和 Codex 默认共用 `~/.xbridge` 下的服务和状态库。**公
 2. 将共用状态目录的插件和 CLI 一起切换到同一套代码，重新打开宿主会话。确认 `xbridge wait --help` 能显示用法，`xbridge submit --help` 列出了 `--respond`，再用新版 `xbridge service start` 启动服务。
 3. 用 `xbridge doctor --json` 检查服务和 `store.schema_version`。若本地帮助里有 `wait`，执行时却返回 `unknown operation 'wait'`，检查旧宿主是否又启动了旧服务，按上面步骤重新切换。
 
-升级保留已有结果及其完整性标记。旧版可能把 Codex 进度消息、同轮混入其他任务的回答或 AGY 空白回复记为 `complete`，这些记录仍可能通过 `--handoff`。交接旧任务前，请用 `xbridge result JOB --json` 核对正文。若同一轮还有其他输入，请先回到原生线程确认回答归属。
+升级保留已有结果及其完整性标记。旧版可能把 Codex 进度消息、同轮混入其他任务的回答或 AGY 空白回复记为 `complete`，这些记录仍可能通过 `--handoff`。交接旧任务前，请用 `xbridge result JOB --json` 核对正文。若同一轮还有其他输入，请先回到原生线程确认回答归属。旧版通过 `--reconcile` 找回的结果还可能缺少问答取消或审批拒绝记录，请用 `xbridge watch JOB --no-follow` 核对原事件。
 
 只有更早的 v1 状态库才涉及 v1 → v2 迁移。服务首次以写入方式打开时，在事务中增加协作字段。仅支持 v1 的运行时无法写入 v2。迁移失败时保留原状态目录，排除故障后再启动。
 

@@ -180,7 +180,7 @@ xbridge result JOB_ID [--attempt A] [--json]
   "delivery": "acknowledged", "cancel": "none", "business_inputs": 1,
   "native_status": "completed", "stop_reason": "end_turn", "text": "…",
   "tools": [{"id": "…", "title": "…", "kind": "read", "status": "completed"}],
-  "permissions": [{"key": "…", "kind": "permission", "outcome": "cancel", "by": "cancel"}],
+  "permissions": [{"key": "…", "kind": "permission", "outcome": "allowed", "by": "access_full"}],
   "completeness": "complete", "evidence": {"source": "live", "connection_id": "…", "native_session_id": "…",
   "native_turn_id": null, "rpc_id": 3, "first_progress_seq": 8, "business_inputs": 1},
   "gaps": [], "error": null
@@ -190,6 +190,8 @@ xbridge result JOB_ID [--attempt A] [--json]
 `text`：ACP 拼接本轮可见消息，保留有效正文的原始空格和换行。拼接后只有空白字符时，正文为 `null`，正常结束时记录 `empty_reply`。Codex 优先取最后一条 `final_answer`，忽略 `commentary`。只有阶段性答案或未完成的文本流时保留文字并标为 `partial`，缺少阶段字段的旧回复仍可使用。实时、历史补录和桌面执行采用相同规则。
 
 Codex 同一轮若还收到其他用户消息、跨线程委派或自动化任务，`gaps` 会包含 `shared_turn`。此时即使任务已 `completed`，有正文的结果也只标为 `partial`，`--handoff` 返回 `wrong_target`。请先核对原生轮次。本任务通过 `--steer` 发出的插话和普通工具回执不触发此限制。
+
+若问答或审批已取消，或审批被拒绝，即使引擎正常返回正文，结果也会标为 `partial`，记录 `permission_refused_during_turn` 并拒绝交接。Codex 的 `--reconcile` 按原执行尝试保存的问答和审批记录做相同判断。仅有 `cancel=too_late` 不会使结果降级。
 
 `result` 读取已经保存的判定。升级不会重新结算旧结果，`--handoff` 仍按库中保存的结果和完整性判断。使用旧任务前请核对正文，详见[升级说明](../README.md#从旧版升级)。
 
