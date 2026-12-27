@@ -6,8 +6,9 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from src.xbridge import cli
@@ -822,6 +823,42 @@ class CodexPermissionRecovery(XBTestCase):
                     self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
         self.assertEqual(len(x.business("codex")), 4)
         self.assertFalse(x.business("agy"))
+
+    def test_reconcile_preserves_explicit_tool_status_across_summary_versions(self):
+        x = self.x
+        agent = {"type": "collabAgentToolCall", "id": "same", "tool": "wait", "senderThreadId": "sender",
+                 "receiverThreadIds": ["receiver"], "agentsStates": {}}
+        image = {"type": "imageGeneration", "id": "same"}
+        for legacy in (False, True):
+            for statuses in (("interrupted", "failed"), ("inProgress", "completed"), ("completed", "inProgress")):
+                with self.subTest(legacy=legacy, statuses=statuses):
+                    x.stop_service()
+                    x.start_service("crash_before_terminal_commit")
+                    items = [{**agent, "status": statuses[0]}, {**image, "status": statuses[1]}]
+                    j = x.job("codex", x.script(*[{"native_item": item} for item in items], {"say": "report"}))
+                    self.assertEqual(x.service.wait(8), 86)
+                    events = [e for e in x.events(j) if e["kind"] == "item.completed" and e["data"]["id"] == "same"]
+                    if legacy:
+                        # 旧版这两类事件只留类型和 ID。只在本次临时库中还原旧摘要。
+                        with closing(sqlite3.connect(x.home / "xbridge.db")) as db, db:
+                            for event in events:
+                                data = {k: event["data"][k] for k in ("type", "id")}
+                                db.execute("UPDATE events SET data=? WHERE job_id=? AND seq=?",
+                                           (json.dumps(data), j, event["seq"]))
+                    result = self.recover(j)
+                    self.assertEqual(tuple(t["status"] for t in result["tools"]), statuses)
+                    if not legacy:
+                        self.assertEqual(tuple(e["data"].get("status") for e in events), statuses)
+                    complete = "inProgress" not in statuses
+                    self.assertEqual(result["completeness"], "complete" if complete else "partial")
+                    self.assertEqual(result["gaps"], [] if complete else ["tool_calls_unfinished"])
+                    target = x.submit("agy", "check", extra=("--handoff", j), expect_ok=complete)
+                    if complete:
+                        x.wait_state(target.data["job_id"], {"completed"})
+                    else:
+                        self.assertError(target, "wrong_target")
+        self.assertEqual(len(x.business("codex")), 6)
+        self.assertEqual(len(x.business("agy")), 2)
 
     def test_only_matching_tool_can_finish_or_replace_its_content(self):
         x = self.x

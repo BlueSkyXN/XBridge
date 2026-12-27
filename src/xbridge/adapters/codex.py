@@ -466,12 +466,7 @@ class CodexHost(Host):
 
     def unfinished_tools(self, art: AttemptRuntime, items: Iterable[dict]) -> bool:
         """只合并当前尝试和已绑定轮次的工具状态。服务可能在收到开始事件前中断。"""
-        if art.from_history:
-            for kind, item in self.svc.store.item_events_for_attempt(art.job_id, art.attempt_id):
-                if item.get("type") in TOOL_TYPES:
-                    status = item.get("status") or ("completed" if kind == "item.completed" else "inProgress")
-                    self._record_tool(art, item, status)
-        finished = {key: t["status"] in TOOL_DONE for key, t in art.tools.items()}
+        states: dict[str, str] = {}
         for item in items:
             itype, ident, status = item.get("type"), item.get("id"), item.get("status")
             if not isinstance(itype, str) or itype not in TOOL_TYPES or not isinstance(status, str):
@@ -479,15 +474,21 @@ class CodexHost(Host):
             if not isinstance(ident, (str, int)) or not ident:
                 continue
             key = _tool_key(itype, ident)
-            if status == "inProgress":
-                # 旧快照不能推翻同一工具已有的结束记录。
-                finished.setdefault(key, False)
-            elif status in TOOL_DONE:
-                finished[key] = True
-                tool = art.tools.get(key)
-                if tool and tool["status"] not in TOOL_DONE:
-                    tool["status"] = status
-        return not all(finished.values())
+            # 旧快照不能推翻同一工具已有的结束记录。
+            if (status == "inProgress" or status in TOOL_DONE) and states.get(key) not in TOOL_DONE:
+                states[key] = status
+        if art.from_history:
+            for kind, item in self.svc.store.item_events_for_attempt(art.job_id, art.attempt_id):
+                if item.get("type") in TOOL_TYPES:
+                    # 旧版协作和图像工具摘要没有状态。优先用同轮原生记录，再按事件名推断。
+                    default = "completed" if kind == "item.completed" else "inProgress"
+                    status = item.get("status") or states.get(_tool_key(item["type"], item.get("id")), default)
+                    self._record_tool(art, item, status)
+        for key, tool in art.tools.items():
+            if tool["status"] not in TOOL_DONE and states.get(key) in TOOL_DONE:
+                tool["status"] = states[key]
+            states[key] = tool["status"]
+        return any(status not in TOOL_DONE for status in states.values())
 
     async def reconcile(self, art: AttemptRuntime) -> dict[str, Any] | None:
         """从线程历史读回已结束的轮次（不调用模型）。"""
@@ -646,16 +647,18 @@ class CodexHost(Host):
     def _item_summary(item: dict[str, Any], limit: int, *, completed: bool) -> dict[str, Any]:
         itype = item.get("type")
         out: dict[str, Any] = {"id": item.get("id"), "type": itype}
+        if itype in TOOL_TYPES and "status" in item:
+            out["status"] = item["status"]
         if itype == "agentMessage" and completed:
             out["text"] = item.get("text")
             out["phase"] = item.get("phase")
         elif itype == "commandExecution":
-            out.update(command=truncate(item.get("command"), 300), status=item.get("status"), exit_code=item.get("exitCode"))
+            out.update(command=truncate(item.get("command"), 300), exit_code=item.get("exitCode"))
         elif itype == "fileChange":
             changes = item.get("changes") or []
-            out.update(status=item.get("status"), paths=[c.get("path") for c in changes if isinstance(c, dict)][:50])
+            out["paths"] = [c.get("path") for c in changes if isinstance(c, dict)][:50]
         elif itype in ("mcpToolCall", "dynamicToolCall"):
-            out.update(server=item.get("server"), tool=item.get("tool"), status=item.get("status"))
+            out.update(server=item.get("server"), tool=item.get("tool"))
             content = _mcp_result_text(item, limit)
             if content is not None:
                 out["content"] = content
