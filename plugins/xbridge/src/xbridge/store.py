@@ -475,6 +475,15 @@ class Store:
             r["data"] = _loads(r["data"])
         return rows
 
+    def item_events_for_attempt(self, job_id: str, attempt_id: str) -> Iterator[tuple[str, dict[str, Any]]]:
+        rows = self.db.execute(
+            "SELECT kind, data FROM events WHERE job_id=? AND attempt_id=?"
+            " AND kind IN ('item.started','item.completed') ORDER BY seq",
+            (job_id, attempt_id),
+        )
+        for kind, raw in rows:
+            yield kind, _loads(raw)
+
     def permissions_for_attempt(self, job_id: str, attempt_id: str) -> list[dict[str, Any]]:
         """按原顺序还原本次尝试的问答和审批记录，不重新发起请求。"""
         rows = self.db.execute(

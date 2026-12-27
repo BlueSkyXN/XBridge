@@ -3,6 +3,8 @@
 import errno
 import io
 import json
+import os
+import signal
 import socket
 import time
 from contextlib import redirect_stderr, redirect_stdout
@@ -603,7 +605,7 @@ class CancellationAndInput(XBTestCase):
 
 class CodexPermissionRecovery(XBTestCase):
     autostart = False
-    config = {"policy": {"permission": "reject"}}
+    config = {"policy": {"permission": "reject"}, "timeouts": {"queue_poll_s": 0.06, "queue_missing_s": 0.5}}
 
     def recover(self, job):
         x = self.x
@@ -618,6 +620,106 @@ class CodexPermissionRecovery(XBTestCase):
         result = x.result(job)
         self.assertEqual(result["evidence"]["source"], "reconcile")
         return result
+
+    def finish_while_stopped(self, job, gate):
+        """只暂停服务，让独立执行器写完原生历史。第一次核对时再中断一次。"""
+        x = self.x
+        history = x.sim_state["codex"] / "sessions" / (x.status(job)["native_session_id"] + ".json")
+        self.assertFalse(json.loads(history.read_text())["turns"])
+        x.service.send_signal(signal.SIGSTOP)
+        try:
+            _, status = os.waitpid(x.service.pid, os.WUNTRACED)
+            self.assertTrue(os.WIFSTOPPED(status))
+            x.release(gate, "finish")
+            turns = x.wait_for(lambda: json.loads(history.read_text())["turns"], timeout=5)
+            self.assertEqual(turns[-1]["status"], "completed")
+        finally:
+            x.service.kill()
+            x.service.wait(8)
+        x.start_service("crash_before_terminal_commit")
+        self.assertEqual(x.cli("submit", "codex", "--reconcile", job, "--json").data["effect"], "reconciling")
+        return self.recover(job)
+
+    def test_missing_question_decision_cannot_authorize_handoff(self):
+        x = self.x
+        for action in ("cancel", "answer"):
+            with self.subTest(action=action):
+                x.stop_service()
+                x.start_service("store_fail_event=permission.resolved")
+                gate = x.gate(action)
+                j = x.job("codex", x.script({"ignore_cancel": True}, {"question": {}},
+                                            {"wait_gate": str(gate)}, {"say": "unverified"}))
+                q, = x.wait_state(j, {"waiting_permission"})["pending_requests"]
+                if action == "cancel":
+                    self.assertEqual(x.cli("cancel", j, "--json").data["effect"], "requested")
+                else:
+                    reply = x.cli("submit", "codex", "--respond", j, "--question-key", q["key"], "--prompt", "yes", "--json")
+                    self.assertError(reply, "storage_failure")
+                x.wait_for(lambda: x.status(j)["service"]["storage"] == "failed")
+                result = self.finish_while_stopped(j, gate)
+                self.assertEqual(result["permissions"][0]["outcome"], "pending")
+                self.assertEqual(result["text"], "unverified")
+                self.assertEqual(result["completeness"], "partial")
+                self.assertIn("permission_unresolved", result["gaps"])
+                self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(len(x.business("codex")), 2)
+        self.assertEqual(len(x.controls("codex", "item/tool/requestUserInput:answer")), 2)
+        self.assertFalse(x.business("agy"))
+
+    def test_storage_failure_stops_unrecorded_automatic_replies(self):
+        x = self.x
+        for event in ("auto_rejected", "auto_allowed", "requested"):
+            with self.subTest(event=event):
+                x.stop_service()
+                x.start_service("store_fail_event=permission." + event)
+                gate = x.gate(event)
+                late = event == "requested"
+                prompt = x.script({"ignore_cancel": True}, {"wait_gate": str(gate)},
+                                  {"question": {}} if late else {"permission": {}}, {"say": "unverified"})
+                j = x.job("codex", prompt, extra=("--access", "full" if event == "auto_allowed" else "read-only"))
+                sid = x.wait_state(j, {"running"})["native_session_id"]
+                if late:
+                    x.cli("cancel", j, "--json")
+                    x.wait_event(j, "cancel.sent")
+                x.release(gate, "go")
+                x.wait_for(lambda: x.status(j)["service"]["storage"] == "failed")
+                self.assertError(x.submit("agy", "blocked", expect_ok=False), "storage_failure")
+                x.service.kill()
+                x.service.wait(8)
+                x.start_service()
+                self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                done = x.wait_state(j, {"outcome_unknown", "completed"})
+                self.assertFalse([r for r in x.controls("codex") if r["session"] == sid and r["method"].endswith(":answer")])
+                self.assertEqual(done["state"], "outcome_unknown")
+                self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(len(x.business("codex")), 3)
+        self.assertFalse(x.business("agy"))
+
+    def test_unfinished_tool_after_answer_needs_matching_completion(self):
+        x = self.x
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                x.stop_service()
+                x.start_service()
+                gate = x.gate(f"tool-{finished}")
+                steps = [{"tool_open": {"id": "build"}}, {"question": {}}, {"wait_gate": str(gate)},
+                         {"tool": {"id": "other", "value": "done"}}]
+                if finished:
+                    steps.append({"tool_finish": {"id": "build", "value": "done"}})
+                j = x.job("codex", x.script(*steps, {"say": "report"}))
+                q, = x.wait_state(j, {"waiting_permission"})["pending_requests"]
+                reply = x.cli("submit", "codex", "--respond", j, "--question-key", q["key"], "--prompt", "go", "--json")
+                self.assertEqual(reply.data["effect"], "answered")
+                result = self.finish_while_stopped(j, gate)
+                self.assertEqual(result["completeness"], "complete" if finished else "partial")
+                self.assertEqual(result["gaps"], [] if finished else ["tool_calls_unfinished"])
+                target = x.submit("agy", "check", extra=("--handoff", j), expect_ok=finished)
+                if finished:
+                    x.wait_state(target.data["job_id"], {"completed"})
+                else:
+                    self.assertError(target, "wrong_target")
+        self.assertEqual(len(x.business("codex")), 2)
+        self.assertEqual(len(x.business("agy")), 1)
 
     def test_cancelled_question_and_normal_followups_keep_their_own_outcomes(self):
         x = self.x

@@ -1861,8 +1861,13 @@ class Service(JobControls):
                 gaps.append("empty_reply")
             if answer_gap:
                 gaps.append(answer_gap)
-            if term.status == "completed" and any(p.get("outcome") in ("rejected", "cancel") for p in art.permissions):
-                gaps.append("permission_refused_during_turn")
+            if term.status == "completed":
+                outcomes = {p.get("outcome") for p in art.permissions}
+                if outcomes.intersection(("rejected", "cancel")):
+                    gaps.append("permission_refused_during_turn")
+                if "pending" in outcomes:
+                    # 回复可能已写入原生连接，但服务未能保存处理结果。不能据此认定已回答或已拒绝。
+                    gaps.append("permission_unresolved")
             art.finalized = True
             state = NATIVE_STATE.get(term.status, "failed")
             if state == "completed" and not gaps:
@@ -2054,26 +2059,28 @@ class Service(JobControls):
     def native_request(self, art: AttemptRuntime, p: PendingRequest) -> None:
         job = self.store.get_job(art.job_id)
         cancelling = job is not None and job["cancel_state"] in CANCELLING
+        # 自动答复也要先留下记录，避免写库失败后执行器继续运行却无法核对审批。
         if not cancelling and (job or {}).get("access") == "full" and p.kind == "permission":
             built = p.build("allow")
             if built is not None:
                 kind, payload = built
-                art.host.respond_soon(p.rpc_id, **{kind: payload})
                 rec = {"key": p.key, "kind": p.kind, "outcome": "allowed", "by": "access_full", **p.summary}
                 art.permissions.append(rec)
                 self.attempt_event(art, "permission.auto_allowed", rec)
+                if not self.storage_failed:
+                    art.host.respond_soon(p.rpc_id, **{kind: payload})
                 return
         policy = self.cfg["policy"]["permission"]
         if not cancelling and policy == "reject" and p.kind != "question":
             built = p.build("reject")
             if built is not None:
                 kind, payload = built
-                art.host.respond_soon(p.rpc_id, **{kind: payload})
                 rec = {"key": p.key, "kind": p.kind, "outcome": "rejected", "by": "policy", **p.summary}
                 art.permissions.append(rec)
                 self.attempt_event(art, "permission.auto_rejected", rec)
+                if not self.storage_failed:
+                    art.host.respond_soon(p.rpc_id, **{kind: payload})
                 return
-        art.pending[p.key] = p
         rec = {"key": p.key, "kind": p.kind, "outcome": "pending", **p.summary}
         if cancelling:
             rec["answerable"] = False
@@ -2085,7 +2092,8 @@ class Service(JobControls):
                     self.store.update_job(art.job_id, state="waiting_permission")
                 self.store.append_event(art.job_id, "permission.requested", rec, source="live", attempt_id=art.attempt_id)
         except StorageFailed:
-            pass
+            return
+        art.pending[p.key] = p
         art.last_native_mono = time.monotonic()
         if cancelling:
             self._spawn(self._cancel_late_requests(art))
