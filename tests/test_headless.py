@@ -788,6 +788,70 @@ class CodexPermissionRecovery(XBTestCase):
                     else:
                         self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
 
+    def test_distinct_tool_types_with_one_id_survive_readback_and_restart(self):
+        x = self.x
+        x.start_service()
+        command = {"type": "commandExecution", "id": "build", "command": "check", "status": "completed"}
+        for readback in (False, True):
+            for restart in (False, True):
+                with self.subTest(readback=readback, restart=restart):
+                    gate = x.gate(f"tools-{readback}-{restart}")
+                    final = {"type": "agentMessage", "phase": "final_answer", "text": "report"}
+                    prompt = x.script(
+                        {"empty_items": readback}, {"tool_open": {"id": "build", "title": "compile"}},
+                        {"native_item": command}, {"wait_gate": str(gate)},
+                        {"native_item": final, "terminal_only": True} if readback else {"say": "report"},
+                    )
+                    j = x.job("codex", prompt)
+                    x.wait_event(j, "item.completed", lambda e: e["data"]["type"] == "commandExecution")
+                    if restart:
+                        result = self.finish_while_stopped(j, gate)
+                    else:
+                        x.release(gate, "go")
+                        x.wait_state(j, {"completed"})
+                        result = x.result(j)
+                    self.assertEqual(result["evidence"]["source"], "reconcile" if restart or readback else "live")
+                    self.assertEqual(result["text"], "report")
+                    self.assertEqual(result["completeness"], "partial")
+                    self.assertEqual(result["gaps"], ["tool_calls_unfinished"])
+                    self.assertEqual(
+                        [(t["kind"], t["id"], t["title"], t["status"]) for t in result["tools"]],
+                        [("mcpToolCall", "build", "compile", "inProgress"),
+                         ("commandExecution", "build", "check", "completed")],
+                    )
+                    self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(len(x.business("codex")), 4)
+        self.assertFalse(x.business("agy"))
+
+    def test_only_matching_tool_can_finish_or_replace_its_content(self):
+        x = self.x
+        x.start_service()
+        opened = {"tool_open": {"id": "build", "title": "compile"}}
+        command = {"native_item": {"type": "commandExecution", "id": "build", "status": "completed"}}
+        snapshot = {"native_item": {"type": "mcpToolCall", "id": "build", "status": "completed"}, "terminal_only": True}
+        dynamic = {"native_item": {"type": "dynamicToolCall", "id": "build", "tool": "review", "status": "completed",
+                                   "result": {"content": [{"type": "text", "text": "feedback"}]}}}
+        for steps, expected, complete in [
+            ([opened, {"tool_finish": {"id": "lint"}}],
+             [("mcpToolCall", "build", "inProgress", None), ("mcpToolCall", "lint", "completed", None)], False),
+            ([command, opened, snapshot],
+             [("commandExecution", "build", "completed", None), ("mcpToolCall", "build", "completed", None)], True),
+            ([opened, {"tool_finish": {"id": "build", "value": "compiled"}}, dynamic],
+             [("mcpToolCall", "build", "completed", "compiled"), ("dynamicToolCall", "build", "completed", "feedback")], True),
+        ]:
+            with self.subTest(expected=expected):
+                j = x.job("codex", x.script(*steps, {"say": "report"}))
+                x.wait_state(j, {"completed"})
+                result = x.result(j)
+                self.assertEqual([(t["kind"], t["id"], t["status"], t.get("content")) for t in result["tools"]], expected)
+                self.assertEqual(result["completeness"], "complete" if complete else "partial")
+                target = x.submit("agy", "review", extra=("--handoff", j), expect_ok=complete)
+                if complete:
+                    x.wait_state(target.data["job_id"], {"completed"})
+                else:
+                    self.assertError(target, "wrong_target")
+        self.assertEqual(len(x.business("agy")), 2)
+
     def test_cancelled_question_and_normal_followups_keep_their_own_outcomes(self):
         x = self.x
         previous = None

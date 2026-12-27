@@ -165,6 +165,11 @@ def _mcp_result_text(item: dict[str, Any], limit: int) -> str | None:
     return truncate("".join(parts), limit) if parts else None
 
 
+def _tool_key(kind: str, ident: Any) -> str:
+    # 共享运行时用字符串作键。编码整对标识，保留 ID 的原始类型，不改变公开字段。
+    return dumps((kind, ident))
+
+
 class CodexHost(Host):
     queue_only = False
     protocol = "codex"
@@ -450,28 +455,37 @@ class CodexHost(Host):
             art.gaps.append("shared_turn")
             return
 
+    @staticmethod
+    def _record_tool(art: AttemptRuntime, summary: dict, status: str) -> None:
+        kind, ident = summary["type"], summary.get("id")
+        tool = art.tools.setdefault(_tool_key(kind, ident), {"id": ident, "kind": kind})
+        tool["title"] = summary.get("command") or summary.get("tool") or summary.get("query") or kind
+        tool["status"] = status
+        if summary.get("content") is not None:
+            tool["content"] = summary["content"]
+
     def unfinished_tools(self, art: AttemptRuntime, items: Iterable[dict]) -> bool:
         """只合并当前尝试和已绑定轮次的工具状态。服务可能在收到开始事件前中断。"""
-        finished = {(t["kind"], t["id"]): t["status"] in TOOL_DONE for t in art.tools.values()}
         if art.from_history:
             for kind, item in self.svc.store.item_events_for_attempt(art.job_id, art.attempt_id):
                 if item.get("type") in TOOL_TYPES:
                     status = item.get("status") or ("completed" if kind == "item.completed" else "inProgress")
-                    finished[item["type"], item.get("id")] = status in TOOL_DONE
+                    self._record_tool(art, item, status)
+        finished = {key: t["status"] in TOOL_DONE for key, t in art.tools.items()}
         for item in items:
             itype, ident, status = item.get("type"), item.get("id"), item.get("status")
             if not isinstance(itype, str) or itype not in TOOL_TYPES or not isinstance(status, str):
                 continue
             if not isinstance(ident, (str, int)) or not ident:
                 continue
-            key = (itype, ident)
+            key = _tool_key(itype, ident)
             if status == "inProgress":
                 # 旧快照不能推翻同一工具已有的结束记录。
                 finished.setdefault(key, False)
             elif status in TOOL_DONE:
                 finished[key] = True
-                tool = art.tools.get(str(ident))
-                if tool and (tool["kind"], tool["id"]) == key and tool["status"] not in TOOL_DONE:
+                tool = art.tools.get(key)
+                if tool and tool["status"] not in TOOL_DONE:
                     tool["status"] = status
         return not all(finished.values())
 
@@ -573,12 +587,8 @@ class CodexHost(Host):
             if itype == "agentMessage":
                 self._record_message(art, item, completed=method == "item/completed")
             if itype in TOOL_TYPES:
-                tool = art.tools.setdefault(str(item.get("id")), {"id": item.get("id"), "kind": itype})
-                tool["title"] = summary.get("command") or summary.get("tool") or summary.get("query") or itype
                 default = "completed" if method == "item/completed" else "inProgress"
-                tool["status"] = item.get("status") or default
-                if summary.get("content") is not None:
-                    tool["content"] = summary["content"]
+                self._record_tool(art, summary, item.get("status") or default)
             kind = "item.started" if method == "item/started" else "item.completed"
             self.svc.attempt_event(art, kind, summary, progress=True)
             if itype in TOOL_TYPES:
