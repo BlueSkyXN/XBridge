@@ -193,7 +193,7 @@ Codex 同一轮若还收到其他用户消息、跨线程委派或自动化任�
 
 若问答或审批已取消，或审批被拒绝，即使引擎正常返回正文，结果也会标为 `partial`，记录 `permission_refused_during_turn` 并拒绝交接。Codex 的 `--reconcile` 按原执行尝试保存的问答和审批记录做相同判断。仅有 `cancel=too_late` 不会使结果降级。
 
-若只查到提问或审批请求，查不到处理结果，`gaps` 会包含 `permission_unresolved`。Codex 直连任务核对时，已启动的工具若在本次尝试和对应原生轮次中都缺少结束记录，会保留 `tool_calls_unfinished`。这两种情况下，已返回的正文可供核对，不能用于 `--handoff`。请查看原生轮次，不要重发任务或答案。
+若只查到提问或审批请求，查不到处理结果，`gaps` 会包含 `permission_unresolved`。Codex 结算时按工具类型和 ID 核对本次尝试与对应原生轮次。即使本地没有启动记录，原生记录明确显示工具仍在执行（`inProgress`）且找不到同一工具的结束记录时，也会标记 `tool_calls_unfinished`。这两种情况下，已返回的正文可供核对，不能用于 `--handoff`。请查看原生轮次，不要重发任务或答案。
 
 `result` 读取已经保存的判定。升级不会重新结算旧结果，`--handoff` 仍按库中保存的结果和完整性判断。使用旧任务前请核对正文，详见[升级说明](../README.md#从旧版升级)。
 

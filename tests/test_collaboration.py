@@ -344,6 +344,19 @@ class DesktopQueue(XBTestCase):
         self.assertEqual(self.x.result(j)["completeness"], "partial")
         self.assertError(self.x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
 
+    def test_native_tool_status_belongs_to_the_matched_turn(self):
+        for status in ("inProgress", "completed"):
+            with self.subTest(status=status):
+                j = self.submit(rid=status)
+                mine = self.turn(self.pending(j)["client_message_id"], "mine-" + status)
+                other = self.turn("other", "foreign")
+                tool = {"type": "mcpToolCall", "id": "build", "status": status}
+                mine["items"].insert(1, tool)
+                other["items"].insert(1, {**tool, "status": "completed" if status == "inProgress" else "inProgress"})
+                self.save({**self.load(), "turns": [mine, other], "queue": []})
+                self.x.wait_state(j, {"completed"})
+                self.assertEqual(self.x.result(j)["gaps"], ["tool_calls_unfinished"] if status == "inProgress" else [])
+
     def test_shared_turn_blocks_handoff_but_tool_receipts_do_not(self):
         scheduled = {**AUTOMATION, "namespace": "codex_app", "name": "automation_update"}
         cases = [

@@ -721,6 +721,73 @@ class CodexPermissionRecovery(XBTestCase):
         self.assertEqual(len(x.business("codex")), 2)
         self.assertEqual(len(x.business("agy")), 1)
 
+    def test_native_tool_evidence_without_a_persisted_start(self):
+        x = self.x
+        build = {"type": "mcpToolCall", "id": "build", "status": "inProgress"}
+        done = {**build, "status": "completed"}
+        cases = [
+            ("paused", [build], False),
+            ("write_failed", [build], False),
+            ("mixed", [done, {**build, "id": "lint"}], False),
+            ("other_kind", [build, {**done, "type": "commandExecution"}], False),
+            ("finished", [build, done], True),
+            ("stale_snapshot", [done, build], True),
+            ("unknown", [{**build, "status": "futureState"}, {**build, "type": "plan"}], True),
+            ("plain", [], True),
+        ]
+        for mode, items, complete in cases:
+            with self.subTest(mode=mode):
+                x.stop_service()
+                failed = mode == "write_failed"
+                x.start_service("store_fail_event=item.started" if failed else None)
+                gate = x.gate(mode)
+                steps = [{"wait_gate": str(gate)}]
+                if mode == "paused":
+                    steps.append({"tool_open": {"id": "build"}})
+                elif failed:
+                    steps.insert(0, {"tool_open": {"id": "build"}})
+                steps.extend({"native_item": item, "terminal_only": True} for item in items)
+                j = x.job("codex", x.script(*steps, {"say": "report", "phase": "final_answer"}))
+                x.wait_state(j, {"running"})
+                if failed:
+                    x.wait_for(lambda: x.status(j)["service"]["storage"] == "failed")
+                result = self.finish_while_stopped(j, gate)
+                self.assertFalse(any(e["kind"] == "item.started" for e in x.events(j)))
+                self.assertEqual(result["text"], "report")
+                self.assertEqual(result["completeness"], "complete" if complete else "partial")
+                self.assertEqual(result["gaps"], [] if complete else ["tool_calls_unfinished"])
+                target = x.submit("agy", "check", extra=("--handoff", j), expect_ok=complete)
+                if complete:
+                    x.wait_state(target.data["job_id"], {"completed"})
+                else:
+                    self.assertError(target, "wrong_target")
+        self.assertEqual(len(x.business("codex")), len(cases))
+        self.assertEqual(len(x.business("agy")), sum(complete for _, _, complete in cases))
+
+    def test_tool_status_from_terminal_or_readback(self):
+        x = self.x
+        x.start_service()
+        for hidden in (False, True):
+            for finished in (False, True):
+                with self.subTest(hidden=hidden, finished=finished):
+                    item = {"type": "mcpToolCall", "id": "build", "status": "completed" if finished else "inProgress"}
+                    steps = [{"hidden": hidden}]
+                    if finished:
+                        steps.append({"tool_open": {"id": "build"}})
+                    steps.extend([{"native_item": item, "terminal_only": True}, {"say": "report"}])
+                    j = x.job("codex", x.script(*steps))
+                    x.wait_state(j, {"completed"})
+                    result = x.result(j)
+                    self.assertEqual(result["evidence"]["source"], "reconcile" if hidden else "live")
+                    self.assertEqual(result["gaps"], [] if finished else ["tool_calls_unfinished"])
+                    if hidden:
+                        event = x.wait_event(j, "result.reconciled")
+                        self.assertEqual(event["data"], {"method": "thread/read", "items": 3})
+                    if finished:
+                        self.assertEqual(result["tools"][0]["status"], "completed")
+                    else:
+                        self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+
     def test_cancelled_question_and_normal_followups_keep_their_own_outcomes(self):
         x = self.x
         previous = None

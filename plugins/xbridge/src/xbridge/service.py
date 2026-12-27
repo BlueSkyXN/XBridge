@@ -1842,15 +1842,20 @@ class Service(JobControls):
             term: NativeTerminal = payload
             # Codex 回读历史时可能才发现本轮还有其他输入。
             gaps = art.gaps
+            items = term.items or []
             if art.open_tools():
                 try:
                     await asyncio.wait_for(art.tools_settled.wait(), float(self.cfg["timeouts"]["settle_s"]))
                 except asyncio.TimeoutError:
-                    gaps.append("tool_calls_unfinished")
+                    # Codex 的结束证据还可能只出现在终态快照或历史里。
+                    if art.host.protocol != "codex":
+                        gaps.append("tool_calls_unfinished")
             text, answer_gap = self._final_text(art)
             source = "reconcile" if art.from_history else "live"
             if art.host.protocol == "codex" and (text is None or answer_gap) and term.status == "completed" and not art.from_history:
                 rec = await art.host.reconcile(art)
+                if rec:
+                    items = [*items, *rec["tools"]]
                 if rec and rec.get("text") is not None:
                     text, answer_gap = rec["text"], rec.get("gap")
                     source = "reconcile"
@@ -1859,6 +1864,8 @@ class Service(JobControls):
                     gaps.append("final_text_missing")
             elif term.status == "completed" and text is None:
                 gaps.append("empty_reply")
+            if art.host.protocol == "codex" and art.host.unfinished_tools(art, items):
+                gaps.append("tool_calls_unfinished")
             if answer_gap:
                 gaps.append(answer_gap)
             if term.status == "completed":

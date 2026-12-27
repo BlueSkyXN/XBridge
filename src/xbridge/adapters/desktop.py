@@ -9,8 +9,8 @@ import time
 from .. import faults
 from ..errors import XBError
 from ..rpc import ConnectionLost, RpcError
-from .base import TOOL_DONE, AttemptRuntime, NativeTerminal
-from .codex import TOOL_TYPES, TURN_STATUS, CodexHost
+from .base import AttemptRuntime, NativeTerminal
+from .codex import TURN_STATUS, CodexHost
 from .queue_protocol import desktop_check, require_queue
 
 
@@ -213,25 +213,6 @@ class DesktopHost(CodexHost):
                 found = (turn, message)
         return found
 
-    def _unfinished_tools(self, art: AttemptRuntime, items: list[dict]) -> bool:
-        # 直连服务中断时，工具可能只留下开始事件。原生端也可能在服务停止后完成同一工具。
-        pending = set()
-        for kind, item in self.svc.store.item_events_for_attempt(art.job_id, art.attempt_id):
-            if item.get("type") not in TOOL_TYPES:
-                continue
-            key = (item["type"], item.get("id"))
-            status = item.get("status") or ("completed" if kind == "item.completed" else "inProgress")
-            if status in TOOL_DONE:
-                pending.discard(key)
-            else:
-                pending.add(key)
-        if not pending:
-            return False
-        for item in items:
-            if item.get("id") and item.get("type") in TOOL_TYPES and item.get("status") in TOOL_DONE:
-                pending.discard((item.get("type"), item["id"]))
-        return bool(pending)
-
     def _record_turn(self, art: AttemptRuntime, turn: dict, message: dict) -> None:
         if not art.native_turn_id or not art.acked or self.svc.store.get_job(art.job_id)["state"] == "reconciling":
             art.native_turn_id = turn["id"]
@@ -256,8 +237,6 @@ class DesktopHost(CodexHost):
             if item.get("type") == "agentMessage"
         }
         self._record_inputs(art, items)
-        if job["route"] == "direct" and self._unfinished_tools(art, items):
-            art.gaps.append("tool_calls_unfinished")
         art.from_history = True
         self.svc.attempt_terminal(
             art,

@@ -17,7 +17,7 @@ from .. import __version__
 from ..errors import XBError
 from ..rpc import ConnectionLost, RpcError
 from ..util import dumps, new_id, truncate
-from .base import AttemptRuntime, Host, NativeTerminal, PendingRequest
+from .base import TOOL_DONE, AttemptRuntime, Host, NativeTerminal, PendingRequest
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..service import SessionRuntime
@@ -450,6 +450,31 @@ class CodexHost(Host):
             art.gaps.append("shared_turn")
             return
 
+    def unfinished_tools(self, art: AttemptRuntime, items: Iterable[dict]) -> bool:
+        """只合并当前尝试和已绑定轮次的工具状态。服务可能在收到开始事件前中断。"""
+        finished = {(t["kind"], t["id"]): t["status"] in TOOL_DONE for t in art.tools.values()}
+        if art.from_history:
+            for kind, item in self.svc.store.item_events_for_attempt(art.job_id, art.attempt_id):
+                if item.get("type") in TOOL_TYPES:
+                    status = item.get("status") or ("completed" if kind == "item.completed" else "inProgress")
+                    finished[item["type"], item.get("id")] = status in TOOL_DONE
+        for item in items:
+            itype, ident, status = item.get("type"), item.get("id"), item.get("status")
+            if not isinstance(itype, str) or itype not in TOOL_TYPES or not isinstance(status, str):
+                continue
+            if not isinstance(ident, (str, int)) or not ident:
+                continue
+            key = (itype, ident)
+            if status == "inProgress":
+                # 旧快照不能推翻同一工具已有的结束记录。
+                finished.setdefault(key, False)
+            elif status in TOOL_DONE:
+                finished[key] = True
+                tool = art.tools.get(str(ident))
+                if tool and (tool["kind"], tool["id"]) == key and tool["status"] not in TOOL_DONE:
+                    tool["status"] = status
+        return not all(finished.values())
+
     async def reconcile(self, art: AttemptRuntime) -> dict[str, Any] | None:
         """从线程历史读回已结束的轮次（不调用模型）。"""
         if self.conn is None or not self.alive or not art.native_turn_id:
@@ -468,7 +493,11 @@ class CodexHost(Host):
                 items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
                 self._record_inputs(art, items)
                 text, gap = select_answer(items)
-                return {"status": turn.get("status"), "items": len(items), "text": text, "gap": gap}
+                tools = [
+                    {"type": i["type"], "id": i.get("id"), "status": i.get("status")}
+                    for i in items if i.get("type") in TOOL_TYPES
+                ]
+                return {"status": turn.get("status"), "items": len(items), "text": text, "gap": gap, "tools": tools}
         return None
 
     # -- 入站消息 ---------------------------------------------------------
