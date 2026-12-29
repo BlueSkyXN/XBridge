@@ -1642,6 +1642,17 @@ class Service(JobControls):
         try:
             host = await self._ensure_host(srt, engine_profile(self.cfg, job["engine"], job["profile"]), job)
             await self._ensure_native(srt, host, job)
+            art = AttemptRuntime(jid, att["attempt_id"], srt.session_id, att["native_session_id"], host,
+                                 asyncio.get_running_loop().create_future(), intent=True, written=bool(att["written_at"]),
+                                 acked=bool(att["acked_at"]), native_turn_id=att["native_turn_id"],
+                                 client_message_id=job["client_message_id"], queued_submission_id=job["queued_submission_id"],
+                                 rpc_id=loads_or(att["rpc_id"], None))
+            live_result = self.store.get_result(jid)
+            if (live_result and live_result["attempt_id"] == art.attempt_id
+                    and "turn_history_unverified" in loads_or(live_result["gaps"], [])):
+                await host.verify_result(art)
+            else:
+                live_result = None
         except (XBError, RpcError, ConnectionLost, _CancelledWhileWaiting) as exc:
             state = "outcome_unknown" if job["delivery"] == "acknowledged" else "delivery_unknown"
             with self._tx():
@@ -1651,19 +1662,15 @@ class Service(JobControls):
             return
         finally:
             srt.opening_job = None
-        art = AttemptRuntime(jid, att["attempt_id"], srt.session_id, att["native_session_id"], host,
-                             asyncio.get_running_loop().create_future(), intent=True, written=bool(att["written_at"]),
-                             acked=bool(att["acked_at"]), native_turn_id=att["native_turn_id"],
-                             client_message_id=job["client_message_id"], queued_submission_id=job["queued_submission_id"],
-                             rpc_id=loads_or(att["rpc_id"], None))
         # 原生历史只有轮次结果，不能从 too_late 推断本地是否取消过问答或审批。
         art.permissions = self.store.permissions_for_attempt(jid, art.attempt_id)
         art.last_native_mono = time.monotonic()
         srt.active = art
         srt.last_job_id = jid
-        self._spawn(host.observe(art))
+        if not live_result:
+            self._spawn(host.observe(art))
         try:
-            await self._finalize(srt, art, await self._await_outcome(art))
+            await self._finalize(srt, art, await self._await_outcome(art), live_result=live_result)
         finally:
             srt.active = None
 
@@ -1832,7 +1839,9 @@ class Service(JobControls):
             "steer_writes": self.store.steer_writes(art.job_id),
         }
 
-    async def _finalize(self, srt: SessionRuntime, art: AttemptRuntime, outcome: tuple[str, Any]) -> None:
+    async def _finalize(
+        self, srt: SessionRuntime, art: AttemptRuntime, outcome: tuple[str, Any], *, live_result: dict | None = None
+    ) -> None:
         kind, payload = outcome
         job_id = art.job_id
         if kind == "lost" and not art.intent:
@@ -1855,8 +1864,19 @@ class Service(JobControls):
             source = "reconcile" if art.from_history else "live"
             # 实时正文完整时，空的终态快照仍可能遗漏同轮输入和工具。核对历史不替换已有的最终正文。
             needs_answer = text is None or answer_gap is not None
-            if art.host.protocol == "codex" and term.status == "completed" and not art.from_history and (needs_answer or not items):
+            unverified = False
+            if live_result:
+                # 核对的是原答复的归属和完整性，观察连接不是正文来源。
+                unverified = needs_answer
+                text, answer_gap = live_result["text"], None
+                # 工具和审批按原尝试重新核对。实时观察到的其他输入或迟到活动不能因历史省略而消失。
+                for gap in loads_or(live_result["gaps"], []):
+                    if gap in ("shared_turn", "native_input_changed", "late_activity_after_stop") and gap not in gaps:
+                        gaps.append(gap)
+            elif art.host.protocol == "codex" and term.status == "completed" and not art.from_history and (needs_answer or not items):
                 rec = await art.host.reconcile(art)
+                if not needs_answer:
+                    unverified = not rec or rec["text"] is None or rec["gap"] is not None
                 if rec:
                     items = [*items, *rec["tools"]]
                 if needs_answer and rec and rec.get("text") is not None:
@@ -1880,6 +1900,9 @@ class Service(JobControls):
                     gaps.append("permission_unresolved")
             art.finalized = True
             state = NATIVE_STATE.get(term.status, "failed")
+            if state == "completed" and unverified:
+                state = "outcome_unknown"
+                gaps.extend([state, "turn_history_unverified"])
             if state == "completed" and not gaps:
                 completeness = "complete"
             elif text or art.tools:
@@ -1899,7 +1922,12 @@ class Service(JobControls):
                     delivery = "acknowledged"
                     if term.status == "error" and not art.acked:
                         delivery = "rejected"
-                    self.store.update_attempt(art.attempt_id, outcome=term.status, ended_at=now_iso(), delivery=delivery)
+                    pending = state == "outcome_unknown"
+                    if pending:
+                        self.store.update_session(srt.session_id, frozen_reason=state, frozen_job_id=job_id)
+                    self.store.update_attempt(
+                        art.attempt_id, outcome="unknown" if pending else term.status, ended_at=now_iso(), delivery=delivery
+                    )
                     self.store.upsert_result(
                         job_id,
                         attempt_id=art.attempt_id,
@@ -1909,12 +1937,13 @@ class Service(JobControls):
                         tools=list(art.tools.values()),
                         permissions=art.permissions,
                         completeness=completeness,
-                        evidence=self._evidence(art, source),
+                        evidence=loads_or(live_result["evidence"], {}) if live_result else self._evidence(art, source),
                         gaps=gaps,
                         error=term.error,
                     )
                     self.store.update_job(
-                        job_id, state=state, delivery=delivery, cancel_state=cancel, ended_at=now_iso(), error=term.error
+                        job_id, state=state, delivery=delivery, cancel_state=cancel, ended_at=None if pending else now_iso(),
+                        error={"reason": "turn_history_unverified"} if pending else term.error,
                     )
                     self.store.append_event(
                         job_id,

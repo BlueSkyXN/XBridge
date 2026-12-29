@@ -10,19 +10,12 @@ from .. import faults
 from ..errors import XBError
 from ..rpc import ConnectionLost, RpcError
 from .base import AttemptRuntime, NativeTerminal
-from .codex import TURN_STATUS, CodexHost
+from .codex import TURN_STATUS, CodexHost, message_text
 from .queue_protocol import desktop_check, require_queue
 
 
 def text_input(text: str) -> list[dict]:
     return [{"type": "text", "text": text, "text_elements": []}]
-
-
-def _message_text(item: dict) -> str | None:
-    parts = item.get("content", item.get("input", []))
-    if not isinstance(parts, list) or len(parts) != 1 or parts[0].get("type") != "text":
-        return None
-    return parts[0].get("text")
 
 
 def confirmed_terminal(turn: dict) -> bool:
@@ -226,10 +219,19 @@ class DesktopHost(CodexHost):
                     source="reconcile",
                     attempt_id=art.attempt_id,
                 )
-        if not confirmed_terminal(turn):
-            return
+        if confirmed_terminal(turn):
+            self._record_terminal(art, turn, message)
+
+    async def verify_result(self, art: AttemptRuntime) -> None:
+        """已有实时终态，只查一遍原轮次。核对期间不重新标为执行中。"""
+        match = await self._find_turn(art)
+        if not match or not confirmed_terminal(match[0]):
+            raise XBError("engine_protocol_error", "同轮记录尚不完整，请稍后核对原任务。")
+        self._record_terminal(art, *match)
+
+    def _record_terminal(self, art: AttemptRuntime, turn: dict, message: dict) -> None:
         job = self.svc.store.get_job(art.job_id)
-        if _message_text(message) != job["prompt"]:
+        if message_text(message) != job["prompt"]:
             art.gaps.append("native_input_changed")
         items = turn["items"]
         art.messages = {

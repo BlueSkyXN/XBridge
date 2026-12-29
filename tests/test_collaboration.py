@@ -394,6 +394,119 @@ class DesktopQueue(XBTestCase):
 
 
 class DirectControls(XBTestCase):
+    def _pending_answer(self, mode, item, *live_steps):
+        x = self.x
+        marker = x.sim_state["codex"] / "next_thread_read"
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_text(mode)
+        j = x.job("codex", x.script(
+            {"empty_items": True}, *live_steps, {"native_item": item, "terminal_only": True},
+            {"say": "live report", "phase": "final_answer"},
+        ), extra=("--route", "direct"))
+        st = x.wait_state(j, {"completed", "outcome_unknown"})
+        self.assertEqual(st["state"], "outcome_unknown")
+        self.assertEqual(st["session_frozen"]["job_id"], j)
+        self.assertIn("--reconcile", st["next"])
+        self.assertEqual(x.cli("wait", j, "--timeout", "0", "--json").rc, 8)
+        reply = x.cli("result", j, "--json")
+        self.assertEqual(reply.rc, 8)
+        r = reply.data
+        self.assertFalse(r["final"])
+        self.assertEqual((r["native_status"], r["delivery"]), ("completed", "acknowledged"))
+        self.assertEqual((r["text"], r["completeness"]), ("live report", "partial"))
+        self.assertIn("turn_history_unverified", r["gaps"])
+        self.assertEqual(r["evidence"]["source"], "live")
+        self.assertEqual(r["evidence"]["native_turn_id"], st["native_turn_id"])
+        self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        return j, r
+
+    def test_unverified_live_answer_rechecks_original_input_and_tools(self):
+        x = self.x
+        tool = {"type": "mcpToolCall", "id": "build", "status": "inProgress"}
+        for mode, item, gap in [
+            ("rpc", {**DELEGATION, "kind": "delegation"}, "shared_turn"),
+            ("lag", {"type": "userMessage", "content": []}, "shared_turn"),
+            ("empty", tool, "tool_calls_unfinished"),
+            ("rpc", {**tool, "status": "completed"}, None),
+        ]:
+            with self.subTest(mode=mode, gap=gap):
+                steps = [{"tool_open": {"id": "build"}}] if item.get("status") == "completed" else []
+                j, before = self._pending_answer(mode, item, *steps)
+                cmd = ("submit", "codex", "--reconcile", j, "--request-id", "verify-" + j, "--json")
+                self.assertEqual(x.cli(*cmd).data["effect"], "reconciling")
+                st = x.wait_state(j, {"completed", "outcome_unknown"})
+                self.assertEqual(st["state"], "completed")
+                self.assertIsNone(st["session_frozen"])
+                self.assertTrue(x.cli(*cmd).data["replayed"])
+                r = x.result(j)
+                self.assertEqual(r["evidence"], before["evidence"])
+                self.assertEqual(r["attempt_id"], before["attempt_id"])
+                self.assertEqual(r["gaps"], [gap] if gap else [])
+                self.assertEqual(r["completeness"], "partial" if gap else "complete")
+                h = x.submit("agy", "check", extra=("--handoff", j), expect_ok=not gap)
+                if gap:
+                    self.assertError(h, "wrong_target")
+                else:
+                    self.assertEqual(r["tools"][0]["status"], "completed")
+                    x.wait_state(h.data["job_id"], {"completed"})
+        self.assertEqual([r["method"] for r in x.business("codex")], ["turn/start"] * 4)
+        self.assertEqual(len(x.business("agy")), 1)
+
+    def test_repeated_inconclusive_reconcile_keeps_live_answer_across_restart(self):
+        x = self.x
+        j, original = self._pending_answer("empty", {**DELEGATION, "kind": "toolResult"})
+        path = x.sim_state["codex"] / "sessions" / (original["evidence"]["native_session_id"] + ".json")
+        data = json.loads(path.read_text())
+        turn, = data["turns"]
+        turn["items"][-1]["text"] = "different history text"
+        x.stop_service(force=False)
+        self.assertEqual(x.result(j), original)
+        x.start_service()
+        for change in [
+            {"items": []}, {"id": "wrong-turn"}, {"status": "inProgress", "completedAt": None},
+            {"items": turn["items"][:1]}, {},
+        ]:
+            with self.subTest(change=change):
+                path.write_text(json.dumps({**data, "turns": [{**turn, **change}]}))
+                self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                st = x.wait_state(j, {"completed", "outcome_unknown"}, timeout=5)
+                if change:
+                    self.assertEqual(st["state"], "outcome_unknown")
+                    self.assertEqual(x.result(j), original)
+                    self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(st["state"], "completed")
+        self.assertEqual(x.result(j)["evidence"], original["evidence"])
+        self.assertEqual(x.result(j)["text"], "live report")
+        h = x.job("agy", "check", extra=("--handoff", j))
+        x.wait_state(h, {"completed"})
+        sent, = x.business("agy")
+        self.assertEqual(json.loads(sent["text"].splitlines()[1]), {"result": "live report"})
+        self.assertEqual(len(x.business("codex")), 1)
+        self.assertFalse(any(e["method"] == "thread/resume" for e in x.sim_log("codex")))
+
+    def test_restarting_during_verification_keeps_live_shared_turn(self):
+        x = self.x
+        j, before = self._pending_answer("lag", {**DELEGATION, "kind": "toolResult"}, {"native_item": AUTOMATION})
+        self.assertIn("shared_turn", before["gaps"])
+        x.stop_service(force=False)
+        path = x.sim_state["codex"] / "sessions" / (before["evidence"]["native_session_id"] + ".json")
+        data = json.loads(path.read_text())
+        # 重查时原生存档已不含实时看到的自动化输入。
+        items = data["turns"][0]["items"]
+        items.remove(next(i for i in items if i.get("name") == AUTOMATION["name"]))
+        path.write_text(json.dumps(data))
+        x.start_service("crash_before_terminal_commit")
+        self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+        self.assertEqual(x.service.wait(8), 86)
+        x.start_service()
+        x.wait_state(j, {"completed"})
+        result = x.result(j)
+        self.assertEqual((result["text"], result["evidence"]), (before["text"], before["evidence"]))
+        self.assertEqual(result["gaps"], ["shared_turn"])
+        self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(len(x.business("codex")), 1)
+        self.assertFalse(x.business("agy"))
+
     def test_empty_terminal_items_check_history_even_with_live_final_answer(self):
         x = self.x
         user = {"type": "userMessage", "content": [{"type": "text", "text": "another input"}]}

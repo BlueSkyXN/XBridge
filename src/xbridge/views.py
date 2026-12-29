@@ -80,7 +80,12 @@ def job_view(store: Store, job: dict[str, Any], live: dict[str, Any] | None = No
         next_step = NEXT_STEPS["service_not_running"]
     elif state in UNKNOWN_STATES:
         next_step = NEXT_STEPS[state]
-        if job.get("client_message_id"):
+        if res and "turn_history_unverified" in loads_or(res.get("gaps"), []):
+            next_step = (
+                f"已收到正文，同轮记录待核实，暂不可交接。请用 xbridge submit {job['engine']} --reconcile {job['job_id']} "
+                "核对原任务，请勿重新派送。"
+            )
+        elif job.get("client_message_id"):
             next_step = f"run xbridge submit {job['engine']} --reconcile {job['job_id']} to check native history; do not resend"
     elif state in TERMINAL_STATES and sess and sess["frozen_job_id"] == job["job_id"]:
         next_step = f"核对结果和迟到的原生活动。确认后执行 xbridge cancel {job['job_id']} 解除会话冻结。"

@@ -104,6 +104,13 @@ def _delivered_prompt(item: dict) -> bool:
     ) and envelope("codex_delegation", "source_thread_id", "input")
 
 
+def message_text(item: dict) -> str | None:
+    parts = item.get("content", item.get("input", []))
+    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict) or parts[0].get("type") != "text":
+        return None
+    return parts[0].get("text")
+
+
 def select_answer(items: Iterable[dict]) -> tuple[str | None, str | None]:
     """仅未标注阶段的旧消息可按末条回复兼容。显式阶段以最终答复为准。"""
     final = legacy = partial = None
@@ -503,24 +510,37 @@ class CodexHost(Host):
         except (RpcError, ConnectionLost):
             return None
         thread = res.get("thread") if isinstance(res, dict) else None
-        if not isinstance(thread, dict) or thread.get("id", art.native_session_id) != art.native_session_id:
+        if not isinstance(thread, dict) or thread.get("id") != art.native_session_id:
             return None
         turns = thread.get("turns")
         if not isinstance(turns, list):
             return None
-        for turn in turns:
-            if isinstance(turn, dict) and turn.get("id") == art.native_turn_id:
-                if not isinstance(turn.get("items"), list):
-                    return None
-                items = [i for i in turn["items"] if isinstance(i, dict)]
-                self._record_inputs(art, items)
-                text, gap = select_answer(items)
-                tools = [
-                    {"type": i["type"], "id": i.get("id"), "status": i.get("status")}
-                    for i in items if i.get("type") in TOOL_TYPES
-                ]
-                return {"status": turn.get("status"), "items": len(items), "text": text, "gap": gap, "tools": tools}
-        return None
+        matches = [t for t in turns if isinstance(t, dict) and t.get("id") == art.native_turn_id]
+        if len(matches) != 1:
+            return None
+        turn = matches[0]
+        items = turn.get("items")
+        if (
+            turn.get("status") != "completed" or turn.get("itemsView", "full") != "full"
+            or not isinstance(items, list) or not all(isinstance(i, dict) and isinstance(i.get("type"), str) for i in items)
+        ):
+            return None
+        self._record_inputs(art, items)
+        # 轮次存在时条目也可能尚未同步。旧版原消息可缺 clientId，仍需核对原文和其后的答复。
+        start = next((
+            n for n, i in enumerate(items)
+            if i.get("type") == "userMessage" and (not i.get("clientId") or i["clientId"] == art.client_message_id)
+        ), None)
+        if start is None:
+            return None
+        if message_text(items[start]) != self.svc.store.get_job(art.job_id)["prompt"]:
+            art.gaps.append("native_input_changed")
+        text, gap = select_answer(items[start + 1 :])
+        tools = [
+            {"type": i["type"], "id": i.get("id"), "status": i.get("status")}
+            for i in items if i.get("type") in TOOL_TYPES
+        ]
+        return {"status": turn["status"], "items": len(items), "text": text, "gap": gap, "tools": tools}
 
     # -- 入站消息 ---------------------------------------------------------
     def on_notification(self, method: str, params: dict[str, Any]) -> None:

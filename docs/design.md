@@ -86,7 +86,7 @@ queued ─▶ opening ─▶ dispatching ─▶ running ⇄ waiting_permission �
 | `state` | `queued` `opening` `dispatching` `running` `waiting_permission` | 尚未结束 |
 | | `native_queued` `reconciling` | 原生队列已收下，或正在核对原生记录 |
 | | `delivery_unknown` | 不确定原生端是否收到业务输入。不会重发，会话冻结 |
-| | `outcome_unknown` | 原生端确认收到，但没有观察到终态，或出现了复用轮次等异常。不会重跑，会话冻结 |
+| | `outcome_unknown` | 原生端确认收到，但未观察到终态、同轮历史待核实或出现复用轮次等异常。不会重跑，会话冻结 |
 | | `completed` `failed` `cancelled` `rejected` `abandoned` | 终态。`abandoned` 表示操作者放弃了一个未知结果的任务 |
 | `delivery` | `not_sent` → `intent` → `written` → `acknowledged`；或 `rejected` | 只升不降。`intent` 在写管道前落盘；`acknowledged` 需要原生证据 |
 | `cancel` | `none` `requested` `sent` `unconfirmed` `confirmed` `too_late` `withdrawn` `rejected_stale` `abandoned` | 取消请求与真实终态分开记录 |
@@ -161,6 +161,8 @@ Codex 的问题可能早于 `turn/start` 回执到达。服务先暂存请求，
 ## 9. 崩溃与恢复
 
 服务启动时，把未正常结束的旧实例标记为异常退出。已有派送意图的桌面任务复用原尝试，只查队列和历史。直接执行的 Codex 任务在状态未知时可用 `submit codex --reconcile JOB` 主动核对。表中未知状态规则适用于直接执行路径。
+
+已收到实时最终正文，但空终态快照无法从历史补全时，保存正文、来源和 `turn_history_unverified`，冻结会话。手工核对复用原尝试，按原消息 ID 和轮次 ID 查询一次完整历史，核对结束时间、输入与工具状态。核对期间任务保持 `reconciling`，没有新派送。证据仍不足时恢复冻结，证据齐全后按同轮记录判断完整性，保留实时正文和原连接的来源信息。
 
 | 断点 | 重启后的处理 |
 |---|---|

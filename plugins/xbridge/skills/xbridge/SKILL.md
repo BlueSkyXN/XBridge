@@ -91,6 +91,7 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --client-id ID result JOB --json
 ```
 
 - 退出码 10 表示任务还没结束，回到第 3 节。
+- 退出码 8 且 `gaps` 含 `turn_history_unverified` 时，Codex 已返回正文，同轮记录待核实。按第 7 节用 `--reconcile` 核对原任务，不重发。仅在 `state=completed` 且 `completeness=complete` 时交接。
 - `text` 是 Agent 的最终回复，`final` 表示是否已到终态，`completeness` 为 `complete` / `partial` / `missing`，`gaps` 列出缺口（例如 `tool_calls_unfinished`、`empty_reply`、`permission_refused_during_turn`）。
 - `result` 只是执行回执。向用户汇报前，按用户的原始目标核对内容，并如实带上 `completeness` 和 `gaps`，不要把 `partial` 说成完成。
 

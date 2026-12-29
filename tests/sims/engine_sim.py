@@ -522,8 +522,24 @@ class Sim:
             data = self.load(tid) if isinstance(tid, str) else None
             if data is None:
                 raise SimError(-32600, "thread not found")
-            self.log("control", method, tid)
-            self.respond(rid, {"thread": self.thread_obj(tid, data, turns=bool(p.get("includeTurns")))})
+            # 只影响下一次带轮次的回读，不改已保存的原生记录。
+            thread = self.thread_obj(tid, data, turns=bool(p.get("includeTurns")))
+            marker = Path(self.state_dir, "next_thread_read")
+            if p.get("includeTurns") and marker.exists():
+                mode = marker.read_text()
+                marker.unlink()
+                self.log("control", method, tid, variant=mode)
+                if mode == "rpc":
+                    raise SimError(-32603, "history unavailable")
+                if mode == "lag":
+                    thread["turns"] = []
+                elif mode == "empty":
+                    thread["turns"][-1]["items"] = []
+                elif mode == "answer":
+                    thread["turns"][-1]["items"][-1]["text"] = "history only"
+            else:
+                self.log("control", method, tid)
+            self.respond(rid, {"thread": thread})
             return
         if method == "thread/unsubscribe":
             self.log("lifecycle", method, p.get("threadId"))
