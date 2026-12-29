@@ -1865,13 +1865,18 @@ class Service(JobControls):
             # 实时正文完整时，空的终态快照仍可能遗漏同轮输入和工具。核对历史不替换已有的最终正文。
             needs_answer = text is None or answer_gap is not None
             unverified = False
+            previous_tools = []
             if live_result:
                 # 核对的是原答复的归属和完整性，观察连接不是正文来源。
                 unverified = needs_answer
                 text, answer_gap = live_result["text"], None
+                previous_tools = loads_or(live_result["tools"], [])
                 # 工具和审批按原尝试重新核对。实时观察到的其他输入或迟到活动不能因历史省略而消失。
                 for gap in loads_or(live_result["gaps"], []):
                     if gap in ("shared_turn", "native_input_changed", "late_activity_after_stop") and gap not in gaps:
+                        gaps.append(gap)
+                    # 旧记录可能只有缺口，没有未完工具的身份。不能用其他工具的结束记录补证。
+                    if gap == "tool_calls_unfinished" and not any(t.get("status") == "inProgress" for t in previous_tools):
                         gaps.append(gap)
             elif art.host.protocol == "codex" and term.status == "completed" and not art.from_history and (needs_answer or not items):
                 rec = await art.host.reconcile(art)
@@ -1887,8 +1892,13 @@ class Service(JobControls):
                     gaps.append("final_text_missing")
             elif term.status == "completed" and text is None:
                 gaps.append("empty_reply")
-            if art.host.protocol == "codex" and art.host.unfinished_tools(art, items):
-                gaps.append("tool_calls_unfinished")
+            if art.host.protocol == "codex":
+                # 身份缺失的旧缺口必须保留，不能让后一次快照中的新工具替代它。
+                retain = (unverified or live_result is not None) and "tool_calls_unfinished" not in gaps
+                unfinished, missing = art.host.check_tools(art, items, previous=previous_tools, retain=retain)
+                unverified = unverified or missing
+                if unfinished and "tool_calls_unfinished" not in gaps:
+                    gaps.append("tool_calls_unfinished")
             if answer_gap:
                 gaps.append(answer_gap)
             if term.status == "completed":

@@ -535,6 +535,10 @@ class Sim:
                     thread["turns"] = []
                 elif mode == "empty":
                     thread["turns"][-1]["items"] = []
+                elif mode == "before_answer":
+                    thread["turns"][-1]["items"].pop()
+                elif mode == "tool_only":
+                    thread["turns"][-1]["items"] = thread["turns"][-1]["items"][1:-1]
                 elif mode == "answer":
                     thread["turns"][-1]["items"][-1]["text"] = "history only"
             else:

@@ -452,6 +452,95 @@ class DirectControls(XBTestCase):
         self.assertEqual([r["method"] for r in x.business("codex")], ["turn/start"] * 4)
         self.assertEqual(len(x.business("agy")), 1)
 
+    def test_pending_native_tools_need_their_own_completion(self):
+        x = self.x
+        tool = {"type": "mcpToolCall", "id": "build", "status": "inProgress"}
+        done = {**tool, "status": "completed"}
+        for label, later in [
+            ("missing", []), ("tool_only", []), ("other_id", [{**done, "id": "other"}]),
+            ("other_type", [{**done, "type": "commandExecution"}]), ("unknown", [{**done, "status": "futureState"}]),
+            ("still_running", [tool]), ("matching", [done]),
+        ]:
+            with self.subTest(label=label):
+                j, before = self._pending_answer("tool_only" if label == "tool_only" else "before_answer", tool)
+                self.assertIn("tool_calls_unfinished", before["gaps"])
+                path = x.sim_state["codex"] / "sessions" / (before["evidence"]["native_session_id"] + ".json")
+                data = json.loads(path.read_text())
+                turn, = data["turns"]
+                turn["items"][1:-1] = later
+                path.write_text(json.dumps(data))
+                if label == "other_type":
+                    x.stop_service(force=False)
+                    x.start_service()
+                self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                x.wait_state(j, {"completed", "outcome_unknown"})
+                result = x.result(j)
+                self.assertEqual((result["text"], result["evidence"]), (before["text"], before["evidence"]))
+                good = label == "matching"
+                self.assertEqual(result["completeness"], "complete" if good else "partial")
+                self.assertEqual("tool_calls_unfinished" in result["gaps"], not good)
+                statuses = [t["status"] for t in result["tools"] if t["kind"] == tool["type"] and t["id"] == tool["id"]]
+                self.assertEqual(statuses, ["completed" if good else "inProgress"])
+                h = x.submit("agy", "review", extra=("--handoff", j), expect_ok=good)
+                if good:
+                    x.wait_state(h.data["job_id"], {"completed"})
+                else:
+                    self.assertError(h, "wrong_target")
+        self.assertEqual(len(x.business("codex")), 7)
+        self.assertEqual(len(x.business("agy")), 1)
+
+    def test_pending_tool_evidence_survives_separate_reads_and_restart(self):
+        x = self.x
+        build = {"type": "mcpToolCall", "id": "build", "status": "inProgress"}
+        command = {**build, "type": "commandExecution"}
+        j, before = self._pending_answer("before_answer", command, {"native_item": build, "terminal_only": True})
+        path = x.sim_state["codex"] / "sessions" / (before["evidence"]["native_session_id"] + ".json")
+        data = json.loads(path.read_text())
+        turn, = data["turns"]
+        self.assertEqual(len(before["tools"]), 2)
+        for n, tools in enumerate(([{**build, "status": "completed"}], [], [{**command, "status": "completed"}])):
+            turn["items"][1:-1] = tools
+            path.write_text(json.dumps(data))
+            x.stop_service(force=False)
+            x.start_service()
+            cmd = ("submit", "codex", "--reconcile", j, "--request-id", f"check-{n}", "--json")
+            self.assertEqual(x.cli(*cmd).data["effect"], "reconciling")
+            st = x.wait_state(j, {"completed", "outcome_unknown"})
+            self.assertTrue(x.cli(*cmd).data["replayed"])
+            self.assertEqual(st["attempt_id"], before["attempt_id"])
+            if n < 2:
+                self.assertEqual(st["state"], "outcome_unknown")
+                self.assertIn("tool_calls_unfinished", x.result(j)["gaps"])
+                self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        result = x.result(j)
+        self.assertEqual(result["completeness"], "complete")
+        self.assertEqual({(t["kind"], t["status"]) for t in result["tools"]},
+                         {("mcpToolCall", "completed"), ("commandExecution", "completed")})
+        h = x.job("agy", "review", extra=("--handoff", j))
+        x.wait_state(h, {"completed"})
+        self.assertEqual(len(x.business("codex")), 1)
+        self.assertEqual(len(x.business("agy")), 1)
+
+    def test_old_pending_tool_gap_without_identity_cannot_be_cleared_by_another_tool(self):
+        x = self.x
+        tool = {"type": "mcpToolCall", "id": "build", "status": "inProgress"}
+        j, before = self._pending_answer("before_answer", tool)
+        x.stop_service(force=False)
+        # 仅在临时库还原旧版只存缺口、没有原生工具标识的待核实记录。
+        with closing(sqlite3.connect(x.home / "xbridge.db")) as db, db:
+            db.execute("UPDATE results SET tools='[]' WHERE job_id=?", (j,))
+        path = x.sim_state["codex"] / "sessions" / (before["evidence"]["native_session_id"] + ".json")
+        data = json.loads(path.read_text())
+        data["turns"][0]["items"][1] = {**tool, "id": "other", "status": "completed"}
+        path.write_text(json.dumps(data))
+        x.start_service()
+        self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+        x.wait_state(j, {"completed", "outcome_unknown"})
+        self.assertIn("tool_calls_unfinished", x.result(j)["gaps"])
+        self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(len(x.business("codex")), 1)
+        self.assertFalse(x.business("agy"))
+
     def test_repeated_inconclusive_reconcile_keeps_live_answer_across_restart(self):
         x = self.x
         j, original = self._pending_answer("empty", {**DELEGATION, "kind": "toolResult"})

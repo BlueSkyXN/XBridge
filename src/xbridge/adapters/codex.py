@@ -471,8 +471,10 @@ class CodexHost(Host):
         if summary.get("content") is not None:
             tool["content"] = summary["content"]
 
-    def unfinished_tools(self, art: AttemptRuntime, items: Iterable[dict]) -> bool:
-        """只合并当前尝试和已绑定轮次的工具状态。服务可能在收到开始事件前中断。"""
+    def check_tools(
+        self, art: AttemptRuntime, items: Iterable[dict], *, previous: list[dict], retain: bool
+    ) -> tuple[bool, bool]:
+        """返回是否有未结束工具，以及本次历史是否遗漏先前未结束的工具。"""
         states: dict[str, str] = {}
         for item in items:
             itype, ident, status = item.get("type"), item.get("id"), item.get("status")
@@ -484,6 +486,19 @@ class CodexHost(Host):
             # 旧快照不能推翻同一工具已有的结束记录。
             if (status == "inProgress" or status in TOOL_DONE) and states.get(key) not in TOOL_DONE:
                 states[key] = status
+                # 待核实结果还会重查。仅保留原生工具的身份和状态，不带入参数或输出。
+                if retain and key not in art.tools:
+                    self._record_tool(art, {"type": itype, "id": ident}, status)
+        missing = set()
+        for tool in previous:
+            key = _tool_key(tool["kind"], tool["id"])
+            status = tool["status"]
+            # 先看本次是否仍能查到旧工具，再合并状态。先前已确认的结束不能被旧快照撤销。
+            if status == "inProgress" and key not in states:
+                missing.add(key)
+            if status in TOOL_DONE or key not in states:
+                states[key] = status
+            art.tools.setdefault(key, tool)
         if art.from_history:
             for kind, item in self.svc.store.item_events_for_attempt(art.job_id, art.attempt_id):
                 if item.get("type") in TOOL_TYPES:
@@ -495,7 +510,8 @@ class CodexHost(Host):
             if tool["status"] not in TOOL_DONE and states.get(key) in TOOL_DONE:
                 tool["status"] = states[key]
             states[key] = tool["status"]
-        return any(status not in TOOL_DONE for status in states.values())
+        unfinished = {key for key, status in states.items() if status not in TOOL_DONE}
+        return bool(unfinished), bool(unfinished & missing)
 
     async def reconcile(self, art: AttemptRuntime) -> dict[str, Any] | None:
         """从线程历史读回已结束的轮次（不调用模型）。"""
@@ -531,11 +547,12 @@ class CodexHost(Host):
             n for n, i in enumerate(items)
             if i.get("type") == "userMessage" and (not i.get("clientId") or i["clientId"] == art.client_message_id)
         ), None)
-        if start is None:
-            return None
-        if message_text(items[start]) != self.svc.store.get_job(art.job_id)["prompt"]:
-            art.gaps.append("native_input_changed")
-        text, gap = select_answer(items[start + 1 :])
+        # 线程和轮次已匹配。原输入尚未同步时不能采用历史正文，但仍要保留该轮的工具状态。
+        text = gap = None
+        if start is not None:
+            if message_text(items[start]) != self.svc.store.get_job(art.job_id)["prompt"]:
+                art.gaps.append("native_input_changed")
+            text, gap = select_answer(items[start + 1 :])
         tools = [
             {"type": i["type"], "id": i.get("id"), "status": i.get("status")}
             for i in items if i.get("type") in TOOL_TYPES
