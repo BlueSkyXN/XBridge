@@ -502,10 +502,17 @@ class CodexHost(Host):
             )
         except (RpcError, ConnectionLost):
             return None
-        thread = (res or {}).get("thread") if isinstance(res, dict) else None
-        for turn in (thread or {}).get("turns") or []:
+        thread = res.get("thread") if isinstance(res, dict) else None
+        if not isinstance(thread, dict) or thread.get("id", art.native_session_id) != art.native_session_id:
+            return None
+        turns = thread.get("turns")
+        if not isinstance(turns, list):
+            return None
+        for turn in turns:
             if isinstance(turn, dict) and turn.get("id") == art.native_turn_id:
-                items = [i for i in turn.get("items") or [] if isinstance(i, dict)]
+                if not isinstance(turn.get("items"), list):
+                    return None
+                items = [i for i in turn["items"] if isinstance(i, dict)]
                 self._record_inputs(art, items)
                 text, gap = select_answer(items)
                 tools = [

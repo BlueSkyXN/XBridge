@@ -394,6 +394,62 @@ class DesktopQueue(XBTestCase):
 
 
 class DirectControls(XBTestCase):
+    def test_empty_terminal_items_check_history_even_with_live_final_answer(self):
+        x = self.x
+        user = {"type": "userMessage", "content": [{"type": "text", "text": "another input"}]}
+        tool = {"type": "mcpToolCall", "id": "lookup", "server": "fixture", "tool": "read", "arguments": {}}
+        cases = [
+            ({**DELEGATION, "kind": "delegation"}, True, "shared_turn"),
+            (AUTOMATION, True, "shared_turn"),
+            ({**user, "clientId": "other"}, True, "shared_turn"),
+            (user, True, "shared_turn"),
+            (user, False, "shared_turn"),
+            ({**tool, "status": "inProgress"}, True, "tool_calls_unfinished"),
+            ({**tool, "status": "completed"}, True, None),
+            ({**DELEGATION, "kind": "toolResult"}, True, None),
+        ]
+        for item, history_only, gap in cases:
+            with self.subTest(item=item, history_only=history_only):
+                j = x.job("codex", x.script(
+                    {"empty_items": True}, {"native_item": item, "terminal_only": history_only},
+                    {"say": "same answer", "phase": "final_answer"},
+                ), extra=("--route", "direct"))
+                x.wait_state(j, {"completed"})
+                result = x.result(j)
+                self.assertEqual(result["text"], "same answer")
+                self.assertEqual(result["evidence"]["source"], "live")
+                self.assertEqual(result["gaps"], [gap] if gap else [])
+                self.assertEqual(result["completeness"], "partial" if gap else "complete")
+                handoff = x.submit("agy", "check", extra=("--handoff", j), expect_ok=not gap)
+                if gap:
+                    self.assertError(handoff, "wrong_target")
+                else:
+                    x.wait_state(handoff.data["job_id"], {"completed"})
+        self.assertEqual(len(x.business("codex")), len(cases))
+        self.assertEqual(len(x.business("agy")), 2)
+
+    def test_empty_snapshot_does_not_import_other_turns_or_count_own_steer(self):
+        x = self.x
+        first = x.job("codex", x.script({"native_item": DELEGATION}, {"say": "mixed"}))
+        x.wait_state(first, {"completed"})
+        self.assertEqual(x.result(first)["gaps"], ["shared_turn"])
+        gate = x.gate("empty-snapshot")
+        j = x.job("codex", x.script(
+            {"empty_items": True}, {"wait_gate": str(gate)}, {"say": "mine", "phase": "final_answer"},
+        ), extra=("--resume", first, "--route", "direct"))
+        x.wait_state(j, {"running"})
+        self.assertEqual(x.cli("submit", "codex", "--steer", j, "--prompt", "clarify", "--json").data["effect"], "steered")
+        x.release(gate, "go")
+        x.wait_state(j, {"completed"})
+        result = x.result(j)
+        self.assertEqual(result["text"], "mine")
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["steer_writes"], 1)
+        self.assertEqual(len(x.controls("codex", "thread/read")), 1)
+        target = x.job("agy", "check", extra=("--handoff", j))
+        x.wait_state(target, {"completed"})
+        self.assertEqual(len(x.business("agy")), 1)
+
     def test_foreign_input_in_live_events_terminal_items_or_readback(self):
         x = self.x
         for flags, step in [

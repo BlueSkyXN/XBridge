@@ -1852,11 +1852,13 @@ class Service(JobControls):
                         gaps.append("tool_calls_unfinished")
             text, answer_gap = self._final_text(art)
             source = "reconcile" if art.from_history else "live"
-            if art.host.protocol == "codex" and (text is None or answer_gap) and term.status == "completed" and not art.from_history:
+            # 实时正文完整时，空的终态快照仍可能遗漏同轮输入和工具。核对历史不替换已有的最终正文。
+            needs_answer = text is None or answer_gap is not None
+            if art.host.protocol == "codex" and term.status == "completed" and not art.from_history and (needs_answer or not items):
                 rec = await art.host.reconcile(art)
                 if rec:
                     items = [*items, *rec["tools"]]
-                if rec and rec.get("text") is not None:
+                if needs_answer and rec and rec.get("text") is not None:
                     text, answer_gap = rec["text"], rec.get("gap")
                     source = "reconcile"
                     self.attempt_event(art, "result.reconciled", {"method": "thread/read", "items": rec.get("items")}, source="reconcile")
