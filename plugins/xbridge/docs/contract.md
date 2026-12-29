@@ -48,7 +48,7 @@ xbridge submit ENGINE (--cwd DIR | --resume JOB_OR_SESSION | --native-session ID
 
 | 选项 | 含义 |
 |---|---|
-| `--cwd` | 新会话的工作区，按 realpath 规范化并保存 |
+| `--cwd` | 新会话的工作区，按 realpath 规范化并保存。显式指定 `--resume`、`--native-session`、`--fork` 或 `--handoff` 时，空字符串或纯空白 ID 返回 `invalid_argument`，不会按工作区新建任务 |
 | `--resume` | 在某个任务（`job_…`）或会话（`ses_…`）所在的会话上继续。引擎、档案、工作区和访问级别必须一致，否则返回 `binding_mismatch` |
 | `--profile` | 默认 `default`。Codex 直接执行可用内置 `questions` 档案。两者共享原生线程，已绑定线程须使用原档案，换档案重新指定 `--native-session` 会返回 `binding_mismatch`。自定义同名档案优先 |
 | `--native-session` | 目标原生会话 ID，必须提供匹配的工作区。首次指定 Codex 持久线程且允许 full 时，默认交给原生队列 |

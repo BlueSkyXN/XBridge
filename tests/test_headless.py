@@ -12,6 +12,9 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from src.xbridge import cli
+from src.xbridge.client import ServiceClient
+from src.xbridge.config import Paths
+from src.xbridge.errors import XBError
 from tests.harness import XBTestCase
 
 
@@ -479,6 +482,41 @@ class SharedAcp(XBTestCase):
         a, b, c = x.business("agy")
         self.assertEqual(a["pid"], b["pid"])
         self.assertNotEqual(b["pid"], c["pid"])
+
+
+class SessionTargets(XBTestCase):
+    autostart = False
+    fields = ("handoff", "resume", "fork", "native_session")
+
+    def test_blank_target_does_not_start_service_or_submit_to_cwd(self):
+        x = self.x
+        for key in self.fields:
+            flag = "--" + key.replace("_", "-")
+            for value in ("", " \t"):
+                with self.subTest(flag=flag, value=value):
+                    r = x.cli("submit", "codex", flag, value, "--cwd", str(x.ws["ws1"]),
+                              "--access", "read-only", "--prompt", "check", "--json")
+                    self.assertError(r, "invalid_argument", 2)
+                    self.assertIn(flag, r.data["error"]["message"])
+        self.assertFalse(x.socket_ok())
+        self.assertFalse((x.home / "xbridge.db").exists())
+
+    def test_service_rejects_blank_target_before_reserving_request(self):
+        x = self.x
+        x.start_service()
+        client = ServiceClient(Paths(x.home), "client-a", {})
+        args = {"engine": "agy", "cwd": str(x.ws["ws1"]), "prompt": "check", "access": "read-only"}
+        for op in ("submit", "submit_v2"):
+            for key in self.fields:
+                with self.subTest(op=op, key=key):
+                    with self.assertRaises(XBError) as caught:
+                        client.call(op, {**args, "request_id": op + key, key: ""})
+                    self.assertEqual(caught.exception.code, "invalid_argument")
+        self.assertEqual(x.rows("SELECT job_id FROM jobs"), [])
+        self.assertEqual(x.rows("SELECT request_id FROM commands"), [])
+        job = x.job("agy", "check", request_id="submit_v2handoff")
+        x.wait_state(job, {"completed"})
+        self.assertEqual(len(x.business("agy")), 1)
 
 
 class ForkDependency(XBTestCase):

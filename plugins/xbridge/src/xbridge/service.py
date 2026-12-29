@@ -31,7 +31,7 @@ from .config import ACCESS_LEVELS, DEFAULT_ACCESS, Paths, engine_profile, load_c
 from .errors import XBError
 from .rpc import ConnectionLost, RpcError
 from .store import ACTIVE_STATES, CANCELLING, TERMINAL_STATES, UNKNOWN_STATES, Store
-from .util import digest, dumps, loads_or, new_id, now_iso, pid_alive, process_start_time, sha256_text
+from .util import digest, dumps, loads_or, new_id, now_iso, pid_alive, process_start_time, sha256_text, validate_target_ids
 from .views import job_view, native_turn_hint, receipt_view, result_view, wait_view
 
 log = logging.getLogger("xbridge.service")
@@ -465,6 +465,7 @@ class Service(JobControls):
     # -- 提交 -------------------------------------------------------------
     async def _op_submit(self, client_id: str, a: dict[str, Any]) -> dict[str, Any]:
         self._require_writable()
+        validate_target_ids(a)
         request_id = _req_str(a, "request_id")
         engine = str(a.get("engine") or "")
         profile = a.get("profile") or "default"

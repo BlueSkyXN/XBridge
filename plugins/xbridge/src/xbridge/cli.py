@@ -18,6 +18,7 @@ from .config import load_config, resolve_paths
 from .doctor import run_doctor
 from .errors import EXIT_NOT_FINAL, EXIT_OK, EXIT_STREAM, EXIT_UNKNOWN, EXIT_USAGE, XBError
 from .store import TERMINAL_STATES, UNKNOWN_STATES, Store
+from .util import validate_target_ids
 from .views import NEXT_STEPS, job_view, live_default, result_view, wait_view
 
 
@@ -161,6 +162,7 @@ def _read_prompt(args: argparse.Namespace) -> str:
 # 命令实现
 # ---------------------------------------------------------------------------
 def cmd_submit(args, client: ServiceClient) -> int:
+    validate_target_ids(vars(args))
     request_id = args.request_id or f"req-{uuid.uuid4().hex}"
     control = next((n for n in ("steer", "respond", "edit", "promote", "reconcile", "release") if getattr(args, n) is not None), None)
     if bool(args.question_key) != (control == "respond"):
