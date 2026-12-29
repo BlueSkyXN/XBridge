@@ -40,11 +40,14 @@ def _operations(protocol: str) -> dict:
     """给出适配器的预期路径。真实线程的模型和写权在派送时核验。"""
     if protocol == "acp":
         return {"submit": ["session/new", "session/prompt"], "resume": ["session/resume or session/load", "session/prompt"],
-                "steer": ["session/prompt"], "fork": ["session/fork", "session/prompt"],
+                "steer": ["session/prompt"],
+                "respond": ["elicitation/create (ask_question)", "session/request_permission (interaction_)"],
+                "fork": ["session/fork", "session/prompt"],
                 "handoff": ["session/new", "session/prompt"]}
     return {"submit": ["thread/start", "turn/start"], "resume": ["thread/resume", "turn/start"],
             "desktop": DESKTOP_PLAN,
-            "steer": ["turn/steer"], "fork": ["thread/fork", "turn/start"], "handoff": ["thread/start", "turn/start"]}
+            "steer": ["turn/steer"], "respond": ["item/tool/requestUserInput"],
+            "fork": ["thread/fork", "turn/start"], "handoff": ["thread/start", "turn/start"]}
 
 
 def run_doctor(
@@ -75,7 +78,7 @@ def run_doctor(
     except XBError as exc:
         if exc.code != "service_unavailable":
             raise
-        if "denied" in exc.message:
+        if not exc.retryable:
             out["service"] = {"running": None, "error": exc.to_dict()}
         else:
             out["service"] = {"running": False, "note": "starts on demand with submit or cancel"}

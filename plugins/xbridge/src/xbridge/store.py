@@ -17,6 +17,7 @@ SCHEMA_VERSION = 2
 TERMINAL_STATES = ("completed", "failed", "cancelled", "rejected", "abandoned")
 UNKNOWN_STATES = ("delivery_unknown", "outcome_unknown")
 ACTIVE_STATES = ("opening", "dispatching", "native_queued", "reconciling", "running", "waiting_permission")
+CANCELLING = ("requested", "sent", "unconfirmed")
 DELIVERY_RANK = {"not_sent": 0, "intent": 1, "written": 2, "acknowledged": 3}
 
 DDL = """
@@ -347,6 +348,16 @@ class Store:
             (session_id,),
         )
 
+    def blocking_job(self, job: dict[str, Any]) -> dict[str, Any] | None:
+        """返回阻塞当前队列项、需要调用者处理的前序任务。"""
+        return self._one(
+            "SELECT job_id FROM jobs WHERE session_id=? AND queue_order<? AND ("
+            " (state='waiting_permission' AND cancel_state NOT IN ('requested','sent')) OR (state='queued' AND hold_reason IS NOT NULL)"
+            " OR (state IN ('dispatching','native_queued','reconciling','running') AND cancel_state='unconfirmed'))"
+            " ORDER BY queue_order LIMIT 1",
+            (job["session_id"], job["queue_order"]),
+        )
+
     def queued_jobs(self, session_id: str) -> list[dict[str, Any]]:
         return self._all(
             "SELECT * FROM jobs WHERE session_id=? AND state='queued' ORDER BY queue_order", (session_id,)
@@ -355,6 +366,13 @@ class Store:
     def jobs_in_states(self, states: tuple[str, ...]) -> list[dict[str, Any]]:
         marks = ",".join("?" for _ in states)
         return self._all(f"SELECT * FROM jobs WHERE state IN ({marks}) ORDER BY created_at", states)
+
+    def branch_origin(self, session_id: str) -> dict[str, Any] | None:
+        # 只有创建分支或交接的任务带 branch，后续任务在队列中调序也不改变来源。
+        return self._one(
+            "SELECT job_id,branch,state,delivery FROM jobs WHERE session_id=? AND branch IS NOT NULL LIMIT 1",
+            (session_id,),
+        )
 
     def session_jobs(self, session_id: str) -> list[dict[str, Any]]:
         return self._all("SELECT * FROM jobs WHERE session_id=? ORDER BY queue_order", (session_id,))
@@ -456,6 +474,37 @@ class Store:
         for r in rows:
             r["data"] = _loads(r["data"])
         return rows
+
+    def item_events_for_attempt(self, job_id: str, attempt_id: str) -> Iterator[tuple[str, dict[str, Any]]]:
+        rows = self.db.execute(
+            "SELECT kind, data FROM events WHERE job_id=? AND attempt_id=?"
+            " AND kind IN ('item.started','item.completed') ORDER BY seq",
+            (job_id, attempt_id),
+        )
+        for kind, raw in rows:
+            yield kind, _loads(raw)
+
+    def permissions_for_attempt(self, job_id: str, attempt_id: str) -> list[dict[str, Any]]:
+        """按原顺序还原本次尝试的问答和审批记录，不重新发起请求。"""
+        rows = self.db.execute(
+            "SELECT kind, data FROM events WHERE job_id=? AND attempt_id=?"
+            " AND kind IN ('permission.requested','permission.resolved','permission.auto_allowed','permission.auto_rejected')"
+            " ORDER BY seq",
+            (job_id, attempt_id),
+        )
+        records = []
+        pending = {}
+        for kind, raw in rows:
+            data = _loads(raw)
+            if kind == "permission.resolved":
+                request = pending.pop(data.get("key"), None)
+                if request is not None:
+                    request.update(data)
+            else:
+                records.append(data)
+                if kind == "permission.requested":
+                    pending[data["key"]] = data
+        return records
 
     # -- 结果 -----------------------------------------------------------
     def upsert_result(self, job_id: str, **fields: Any) -> None:

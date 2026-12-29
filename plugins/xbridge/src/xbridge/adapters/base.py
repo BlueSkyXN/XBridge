@@ -8,6 +8,7 @@ XBridge 事件，服务先落盘再广播。尚未登记的原生会话收到的
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import shutil
 from collections import defaultdict, deque
@@ -44,6 +45,40 @@ class PendingRequest:
     summary: dict[str, Any]
     build: Callable[[str], tuple[str, Any] | None]  # 决定 -> ("result"|"error", 载荷)
 
+    def answer(self, text: str) -> dict:
+        """单题直接传文字或选项 ID，多题按原生问题 ID 一次性回答。"""
+        if self.kind != "question" or not self.summary.get("answerable"):
+            raise XBError("wrong_target", "只能回答当前支持的业务问题。")
+        fields = self.summary["fields"]
+        if len(fields) == 1:
+            values = {fields[0]["id"]: text.rstrip("\r\n")}
+        else:
+            def unique_answers(pairs):
+                answers = dict(pairs)
+                if len(answers) != len(pairs):
+                    raise XBError("invalid_argument", "每个问题 ID 只能提供一个答案。")
+                return answers
+
+            try:
+                values = json.loads(text, object_pairs_hook=unique_answers)
+            except ValueError:
+                raise XBError("invalid_argument", "多题回答需要提供问题 ID 到答案的 JSON 对象。") from None
+        if not isinstance(values, dict) or set(values) != {field["id"] for field in fields}:
+            raise XBError("invalid_argument", "请按当前问题 ID 回答全部问题。")
+        for field in fields:
+            value = values[field["id"]]
+            if not isinstance(value, str) or not value.strip() or (
+                not field["allow_text"] and value not in {option["id"] for option in field["options"]}
+            ):
+                raise XBError("invalid_argument", "请按问题要求提供非空文字或当前有效的选项 ID。")
+        if self.method == "session/request_permission":
+            return {"outcome": {"outcome": "selected", "optionId": values[fields[0]["id"]]}}
+        if self.method == "elicitation/create":
+            return {"action": "accept", "content": values}
+        if self.method == "item/tool/requestUserInput":
+            return {"answers": {key: {"answers": [value]} for key, value in values.items()}}
+        raise XBError("wrong_target", "此原生请求不支持回答。")
+
 
 @dataclass
 class AttemptRuntime:
@@ -57,22 +92,22 @@ class AttemptRuntime:
     native_turn_id: str | None = None
     observed_turn_id: str | None = None
     client_message_id: str | None = None
+    user_input_key: tuple[str | None, str | None] | None = None
     queued_submission_id: str | None = None
     prompt_count: int = 0
     prompt_results: dict[int, NativeTerminal] = field(default_factory=dict)
     from_history: bool = False
-    pending_turn_events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    pending_turn_events: list[tuple[str, dict[str, Any], Any]] = field(default_factory=list)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     intent: bool = False
     written: bool = False
     acked: bool = False
     finalized: bool = False
     text_parts: list[str] = field(default_factory=list)
-    messages: dict[str, str] = field(default_factory=dict)
+    messages: dict[str, dict[str, Any]] = field(default_factory=dict)
     tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     permissions: list[dict[str, Any]] = field(default_factory=list)
     pending: dict[str, PendingRequest] = field(default_factory=dict)
-    cancel_sent: bool = False
     cancel_deferred: bool = False
     first_progress_seq: int | None = None
     last_native_mono: float = 0.0
@@ -216,22 +251,17 @@ class Host:
 
         asyncio.get_running_loop().create_task(_send())
 
-    async def answer_pending(self, art: AttemptRuntime, p: PendingRequest, decision: str) -> str | None:
-        """应答一个挂起的原生请求。返回结果标签；没有安全的应答方式时返回 None。"""
-        built = p.build(decision)
-        if built is None:
-            return None
-        kind, payload = built
-        if self.conn is None:
-            return None
-        try:
-            if kind == "error":
-                await self.conn.respond(p.rpc_id, error=payload)
-            else:
-                await self.conn.respond(p.rpc_id, result=payload)
-        except Exception as exc:
-            log.info("answering %s failed: %s", p.method, exc)
-        return decision
+    async def cancel_pending(self, art: AttemptRuntime, before_write) -> None:
+        assert self.conn is not None
+        for pending in list(art.pending.values()):
+            built = pending.build("cancel")
+            if built is None or art.pending.get(pending.key) is not pending:
+                continue
+            kind, payload = built
+            await self.conn.respond(
+                pending.rpc_id, **{kind: payload}, before_write=before_write,
+                on_written=lambda p=pending: self.svc.resolve_pending(art, p, "cancel", by="cancel"),
+            )
 
     # -- 协议操作（由子类实现） ----------------------------------------------------
     async def new_session(self, srt: "SessionRuntime", job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -249,7 +279,7 @@ class Host:
     async def send_prompt(self, art: AttemptRuntime, text: str, before_write) -> None:
         raise NotImplementedError
 
-    async def cancel(self, art: AttemptRuntime) -> bool:
+    async def cancel(self, art: AttemptRuntime, before_write) -> bool:
         """发送原生取消。尚无原生轮次 ID、只能延后发送时返回 False。"""
         raise NotImplementedError
 

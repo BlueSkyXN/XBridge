@@ -10,6 +10,16 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from .errors import XBError
+
+
+def validate_target_ids(args: dict[str, Any]) -> None:
+    """只有省略目标时才能按工作区新建会话，显式空值不能走这条路径。"""
+    for key in ("resume", "native_session", "fork", "handoff"):
+        value = args.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise XBError("invalid_argument", f"--{key.replace('_', '-')} 需要非空 ID。")
+
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:20]}"

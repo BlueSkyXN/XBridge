@@ -20,11 +20,11 @@ class JobControls:
         self._require_writable()
         action = a.get("control")
         jid, rid = a.get("target"), a.get("request_id")
-        if action not in ("steer", "edit", "promote", "release", "reconcile") or not jid or not rid:
+        if action not in ("steer", "respond", "edit", "promote", "release", "reconcile") or not jid or not rid:
             raise XBError("invalid_argument", "specify a control, job ID and request ID")
         prompt = a.get("prompt", "")
-        if action in ("steer", "edit") and (
-            not prompt.strip() or len(prompt.encode()) > self.cfg["limits"]["prompt_bytes"]
+        if action in ("steer", "edit", "respond") and (
+            not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > self.cfg["limits"]["prompt_bytes"]
         ):
             raise XBError("invalid_argument", "provide a nonempty prompt within limits.prompt_bytes")
         fingerprint = digest(a)
@@ -101,7 +101,14 @@ class JobControls:
                     or job["cancel_state"] not in ("none", "rejected_stale")
                 ):
                     raise XBError("wrong_target", "this job is not available for that operation")
-                if action == "steer":
+                if action == "respond":
+                    key = a.get("question_key")
+                    pending = art.pending.get(key) if isinstance(key, str) else None
+                    if state != "waiting_permission" or pending is None:
+                        raise XBError("wrong_target", "问题已失效或不属于当前任务，请重新查看 status。")
+                    answer = pending.answer(prompt)
+                    receipt["question_key"] = key
+                elif action == "steer":
                     if state == "running" and a.get("expect_turn") and art.native_turn_id != a["expect_turn"]:
                         raise XBError("wrong_target", "active turn ID does not match --expect-turn")
                     if isinstance(art.host, DesktopHost):
@@ -144,6 +151,7 @@ class JobControls:
                 or art.done.done()
                 or current["state"] != state
                 or current["cancel_state"] not in ("none", "rejected_stale")
+                or (action == "respond" and art.pending.get(key) is not pending)
             ):
                 raise XBError("wrong_target", "job changed before this operation was sent")
 
@@ -154,7 +162,13 @@ class JobControls:
             else:
                 async with srt.lock:
                     guard(None)
-                    if action == "steer":
+                    if action == "respond":
+                        await art.host.conn.respond(
+                            pending.rpc_id, result=answer, before_write=guard,
+                            on_written=lambda: self.resolve_pending(art, pending, "answered", by=client_id),
+                        )
+                        receipt["effect"] = "answered"
+                    elif action == "steer":
                         await self._steer(art, prompt, guard, receipt)
                     else:
                         await self._modify_queue(art, job, prompt, guard, receipt)

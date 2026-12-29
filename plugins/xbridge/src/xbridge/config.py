@@ -46,7 +46,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "policy": {
         # hold：原生权限/问答请求保持挂起，直到取消或超时。
-        # reject：工具权限请求选择拒绝项；问答类请求一律不作答。
+        # reject：工具权限请求选择拒绝项；业务问题只接受控制者的显式回答。
         "permission": "hold",
         "permission_timeout_s": 300,
     },
@@ -185,13 +185,29 @@ def engine_profile(cfg: dict[str, Any], engine: str, profile: str = "default") -
     base = {k: v for k, v in engines[engine].items() if k != "profiles"}
     if profile != "default":
         profiles = engines[engine].get("profiles") or {}
-        if profile not in profiles:
+        questions_available = engine == "codex" and base.get("protocol") == "codex"
+        if profile in profiles:
+            base = _merge(base, profiles[profile])
+        elif profile == "questions" and questions_available:
+            # 只为显式选择的直接线程提供原生提问工具。保留档案已有的其他工具设置。
+            key = "features.code_mode.excluded_tool_namespaces"
+            config = (base.get("thread") or {}).get("config") or {}
+            excluded = config.get(key, [])
+            if not isinstance(excluded, list) or not all(isinstance(item, str) for item in excluded):
+                raise XBError("invalid_argument", f"engines.codex.thread.config.{key} 需要字符串数组。")
+            base = _merge(base, {"thread": {"config": {
+                "features.default_mode_request_user_input": True,
+                key: list(dict.fromkeys([*excluded, "message_user"])),
+            }}})
+        else:
+            known = set(profiles)
+            if questions_available:
+                known.add("questions")
             raise XBError(
                 "invalid_argument",
                 f"unknown profile {profile!r} for engine {engine!r}",
-                details={"known": ["default", *sorted(profiles)]},
+                details={"known": ["default", *sorted(known)]},
             )
-        base = _merge(base, profiles[profile])
     if base.get("protocol") not in ("acp", "codex"):
         raise XBError("invalid_argument", f"engine {engine!r} has unsupported protocol {base.get('protocol')!r}")
     if not base.get("command"):

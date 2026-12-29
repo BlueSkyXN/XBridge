@@ -203,7 +203,7 @@ class NativeConnection:
             log.exception("on_exit handler failed")
 
     # -- 写入 -----------------------------------------------------------
-    async def _write(self, msg: dict[str, Any]) -> None:
+    async def _write(self, msg: dict[str, Any], *, on_written=None) -> None:
         if self._lost or self.proc is None or self.proc.stdin is None:
             raise ConnectionLost(self._lost_reason or "connection not open")
         if self.jsonrpc_field:
@@ -211,6 +211,8 @@ class NativeConnection:
         data = (dumps(msg) + "\n").encode("utf-8")
         try:
             self.proc.stdin.write(data)
+            if on_written is not None:
+                on_written()
             await self.proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, RuntimeError, OSError) as exc:
             raise ConnectionLost(f"write failed: {exc}") from exc
@@ -235,8 +237,8 @@ class NativeConnection:
                 raise
         return rpc_id, fut
 
-    async def request(self, method: str, params: dict[str, Any], *, timeout: float | None = None) -> Any:
-        _, fut = await self.send_request(method, params)
+    async def request(self, method: str, params: dict[str, Any], *, timeout: float | None = None, before_write=None) -> Any:
+        _, fut = await self.send_request(method, params, before_write=before_write)
         if timeout is None:
             return await fut
         try:
@@ -244,21 +246,28 @@ class NativeConnection:
         except asyncio.TimeoutError:
             raise RpcError("timeout", f"{method} did not answer within {timeout}s") from None
 
-    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+    async def notify(self, method: str, params: dict[str, Any] | None = None, *, before_write=None) -> None:
         async with self._write_lock:
             msg: dict[str, Any] = {"method": method}
             if params is not None:
                 msg["params"] = params
+            if before_write is not None:
+                before_write(None)
             await self._write(msg)
 
-    async def respond(self, rpc_id: Any, *, result: Any = None, error: dict[str, Any] | None = None) -> None:
+    async def respond(
+        self, rpc_id: Any, *, result: Any = None, error: dict[str, Any] | None = None,
+        before_write=None, on_written=None,
+    ) -> None:
         async with self._write_lock:
             msg: dict[str, Any] = {"id": rpc_id}
             if error is not None:
                 msg["error"] = error
             else:
                 msg["result"] = result if result is not None else {}
-            await self._write(msg)
+            if before_write is not None:
+                before_write(rpc_id)
+            await self._write(msg, on_written=on_written)
 
     # -- 关闭 -----------------------------------------------------------
     def stop_mode(self) -> str | None:

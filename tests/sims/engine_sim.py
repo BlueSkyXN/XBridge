@@ -22,6 +22,7 @@ import os
 import sys
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 SANDBOX = {"read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}
@@ -52,6 +53,7 @@ class Turn:
         self.items: list[dict[str, Any]] = []
         self.msg_id: str | None = None
         self.msg_text = ""
+        self.phase: str | None = None
         self.counter = 0
 
     @property
@@ -225,11 +227,20 @@ class Sim:
             if turn.cancelled:
                 break
             if "say" in step:
+                if isinstance(emit, CodexEmitter) and step.get("phase") != turn.phase:
+                    emit._flush_message()
+                    turn.phase = step.get("phase")
                 emit.say(str(step["say"]))
             elif "say_var" in step:
                 emit.say(str(step["say_var"]).format(**turn.vars))
             elif "think" in step:
                 emit.think(str(step["think"]))
+            elif "native_item" in step and isinstance(emit, CodexEmitter):
+                emit._flush_message()
+                item = {"id": turn.next_id("item"), **step["native_item"]}
+                turn.items.append(item)
+                if not turn.flags.get("hidden") and not step.get("terminal_only"):
+                    self.notify("item/completed", {**emit._base(), "item": item})
             elif "burst" in step:
                 spec = step["burst"]
                 for i in range(int(spec.get("count", 100))):
@@ -254,6 +265,8 @@ class Sim:
                 emit.tool_end(spec["id"], spec.get("value"), "completed")
             elif "sleep" in step:
                 await self.sleep(turn, float(step["sleep"]))
+            elif "wait_gate" in step:
+                await self.wait_file(turn, step["wait_gate"], 10)
             elif "wait_cancel" in step:
                 await self._until_cancel(turn)
             elif "permission" in step:
@@ -284,6 +297,7 @@ class Sim:
     # -- ACP ----------------------------------------------------------------
     async def acp_request(self, rid: Any, method: str, p: dict[str, Any]) -> None:
         if method == "initialize":
+            self.form_enabled = p.get("clientCapabilities", {}).get("elicitation") == {"form": {}}
             caps = {"close": {}} if self.no_resume else {"resume": {}, "close": {}, "fork": {}}
             self.respond(
                 rid,
@@ -374,7 +388,10 @@ class Sim:
             if not turn.responded:
                 stop = "cancelled" if (turn.cancelled and not turn.flags.get("complete_on_cancel")) else "end_turn"
                 turn.responded = True
-                self.respond(rid, {"stopReason": stop})
+                result = {"stopReason": stop}
+                if any(step.get("usage") for step in turn.steps):
+                    result["usage"] = {"inputTokens": 7, "outputTokens": 3, "totalTokens": 10}
+                self.respond(rid, result)
             return
         raise SimError(-32601, f"method not found: {method}")
 
@@ -475,6 +492,9 @@ class Sim:
             if not turn or p["expectedTurnId"] != turn.turn_id:
                 raise SimError(-32600, "turn changed")
             self.log("business", method, tid, p["input"][0]["text"], turn_id=turn.turn_id)
+            item = {"type": "userMessage", "id": turn.next_id("user"), "clientId": p["clientUserMessageId"], "content": p["input"]}
+            turn.items.append(item)
+            self.notify("item/completed", {"threadId": tid, "turnId": turn.turn_id, "item": item})
             self.respond(rid, {"turnId": turn.turn_id})
             return
         if method == "thread/start":
@@ -482,7 +502,7 @@ class Sim:
             tid = "thr_" + uuid.uuid4().hex[:12]
             data = {"cwd": cwd, "turns": []}
             self.save(tid, data)
-            self.log("lifecycle", method, tid)
+            self.log("lifecycle", method, tid, config=p.get("config"))
             self.respond(rid, self.thread_response(tid, data, p))
             self.notify("thread/started", {"thread": self.thread_obj(tid, data)})
             return
@@ -494,7 +514,7 @@ class Sim:
             if self.resume_held:
                 self.log("lifecycle", "thread/resume:held", tid)
                 raise SimError(-32600, f"thread {tid} already has an active writer")
-            self.log("lifecycle", method, tid)
+            self.log("lifecycle", method, tid, config=p.get("config"))
             self.respond(rid, self.thread_response(tid, data, p))
             return
         if method == "thread/read":
@@ -502,8 +522,28 @@ class Sim:
             data = self.load(tid) if isinstance(tid, str) else None
             if data is None:
                 raise SimError(-32600, "thread not found")
-            self.log("control", method, tid)
-            self.respond(rid, {"thread": self.thread_obj(tid, data, turns=bool(p.get("includeTurns")))})
+            # 只影响下一次带轮次的回读，不改已保存的原生记录。
+            thread = self.thread_obj(tid, data, turns=bool(p.get("includeTurns")))
+            marker = Path(self.state_dir, "next_thread_read")
+            if p.get("includeTurns") and marker.exists():
+                mode = marker.read_text()
+                marker.unlink()
+                self.log("control", method, tid, variant=mode)
+                if mode == "rpc":
+                    raise SimError(-32603, "history unavailable")
+                if mode == "lag":
+                    thread["turns"] = []
+                elif mode == "empty":
+                    thread["turns"][-1]["items"] = []
+                elif mode == "before_answer":
+                    thread["turns"][-1]["items"].pop()
+                elif mode == "tool_only":
+                    thread["turns"][-1]["items"] = thread["turns"][-1]["items"][1:-1]
+                elif mode == "answer":
+                    thread["turns"][-1]["items"][-1]["text"] = "history only"
+            else:
+                self.log("control", method, tid)
+            self.respond(rid, {"thread": thread})
             return
         if method == "thread/unsubscribe":
             self.log("lifecycle", method, p.get("threadId"))
@@ -523,6 +563,26 @@ class Sim:
             if data is None:
                 raise SimError(-32600, "thread not found")
             text = "".join(i.get("text", "") for i in p.get("input") or [] if isinstance(i, dict) and i.get("type") == "text")
+            # 交接正文由服务封装，单独指定下一次请求的回执，不改动业务输入。
+            marker = Path(self.state_dir, "next_turn_start")
+            fault = None
+            if marker.exists():
+                fault = marker.read_text()
+                marker.unlink()
+                if fault not in ("history_only", "at_limit"):
+                    self.log("business", method, tid, text, accepted=False)
+                    if fault == "reject":
+                        raise SimError(-32602, "input rejected")
+                    if fault in ("overflow", "overflow_late"):
+                        for _ in range(257):
+                            self.notify("turn/plan/updated", {"threadId": tid, "turnId": "foreign", "plan": []})
+                        if fault == "overflow_late":
+                            self.respond(rid, {"turn": {"id": "late"}})
+                        return
+                    if fault == "no_turn_id":
+                        self.notify("turn/started", {"threadId": tid, "turn": {}})
+                    self.respond(rid, {})
+                    return
             reused = self.reused.pop(tid, None)
             if reused is not None:
                 # 并入仍在活动的轮次：同一 ID，不新建轮次。
@@ -540,12 +600,32 @@ class Sim:
             turn = Turn(tid, turn_id, steps, text)
             self.log("business", method, tid, text, turn_id=turn_id, concurrent=tid in self.active)
             self.active[tid] = turn
+            if steps and steps[0].get("ack_gate"):
+                await self.wait_file(turn, steps[0]["ack_gate"], 10)
+            early_question = None
+            if steps and steps[0].get("ask_before_ack"):
+                request_id = self.next_req
+                early_question = asyncio.create_task(CodexEmitter(self, turn).question({}))
+                await asyncio.sleep(0)
+                if steps[0].get("resolve_before_ack"):
+                    # 原生端已自行处理问题，通知里只有线程 ID 和请求 ID。
+                    self.pending.pop(request_id).cancel()
+                    self.notify("serverRequest/resolved", {"threadId": tid, "requestId": request_id})
+                    early_question = None
+            if fault == "history_only":
+                self.respond(rid, {})
+                turn.flags["drop_ack"] = True
+            if fault == "at_limit":
+                for _ in range(256):
+                    self.notify("turn/plan/updated", {"threadId": tid, "turnId": turn_id, "plan": []})
             if not turn.flags.get("drop_ack"):
                 self.respond(rid, {"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
             turn.items.append({"type": "userMessage", "id": turn.next_id("user"), "clientId": p.get("clientUserMessageId"), "content": [{"type": "text", "text": text}]})
             if not turn.flags.get("drop_ack"):
                 self.notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
             emit = CodexEmitter(self, turn)
+            if early_question:
+                await early_question
             await self.run_steps(turn, emit, rid)
             if turn.flags.get("fake_completed"):
                 return
@@ -606,6 +686,25 @@ class AcpEmitter(Emitter):
         await self._ask(options, spec.get("title", "write a file"))
 
     async def question(self, spec: dict[str, Any]) -> None:
+        if "form" in spec:
+            if not self.sim.form_enabled:
+                raise SimError(-32602, "client did not advertise form elicitation")
+            tid = self.turn.next_id("call")
+            self.update({
+                "sessionUpdate": "tool_call", "toolCallId": tid, "name": spec.get("tool", "ask_question"),
+                "kind": "other", "status": "pending", "title": "Run ask_question",
+            })
+            resp = await self.sim.request("elicitation/create", {
+                "sessionId": self.turn.session, "toolCallId": tid, "mode": "form",
+                "message": "The agent has a question.", "requestedSchema": spec["form"],
+            })
+            answer = resp.get("result") or {}
+            self.sim.log("control", "elicitation/create:answer", self.turn.session, answer=answer)
+            self.turn.vars["permission_outcome"] = answer
+            self.tool_end(tid, None, "completed")
+            if answer.get("action") == "cancel":
+                self.turn.cancel.set()
+            return
         # AGY 在客户端未声明 elicitation 时，用 session/request_permission 发固定选项问题：
         # toolCallId 以 interaction_ 开头，选项是答案，其中可能带 reject 类选项。
         options = [
@@ -632,6 +731,8 @@ class CodexEmitter(Emitter):
         if t.msg_id is None:
             return
         item = {"type": "agentMessage", "id": t.msg_id, "text": t.msg_text}
+        if t.phase is not None:
+            item["phase"] = t.phase
         t.items.append(item)
         if not t.flags.get("hidden"):
             self.sim.notify("item/completed", {**self._base(), "item": item, "completedAtMs": int(time.time() * 1000)})
@@ -702,7 +803,9 @@ class CodexEmitter(Emitter):
             {
                 "itemId": self.turn.next_id("ask"),
                 "isBlocking": True,
-                "questions": [{"id": "q1", "header": "Pick", "question": spec.get("text", "Which option?"), "options": []}],
+                "questions": spec.get("questions", [
+                    {"id": "q1", "header": "Pick", "question": spec.get("text", "Which option?"), "options": []}
+                ]),
             },
         )
 

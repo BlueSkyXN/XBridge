@@ -2,5 +2,5 @@
   "name": "xbridge",
   "author": {"name": "XBridge contributors"},
   "version": "0.1.0",
-  "description": "委派和跟踪本机 AGY、Codex 任务，向已有的 Codex 桌面线程排队。"
+  "description": "从 Claude Code 或 Codex 无头调用本机 Codex 或 AGY，跟踪任务、回答业务问题，也可向已有的 Codex 桌面线程排队。"
 }
