@@ -378,7 +378,7 @@ class Service(JobControls):
         sess = self.store.get_session(job["session_id"])
         if sess and not sess.get("frozen_reason"):
             self.store.update_session(job["session_id"], frozen_reason=new_state, frozen_job_id=job_id)
-        self.store.upsert_result(
+        self._save_unknown_result(
             job_id,
             attempt_id=att["attempt_id"],
             completeness="missing",
@@ -391,6 +391,19 @@ class Service(JobControls):
             {"reason": "service_restarted", "delivery": att["delivery"]},
             attempt_id=att["attempt_id"],
         )
+
+    def _save_unknown_result(self, job_id: str, *, attempt_id: str, gaps: list[str], **initial: Any) -> None:
+        previous = self.store.get_result(job_id)
+        if previous and previous["attempt_id"] == attempt_id:
+            known = loads_or(previous["gaps"], [])
+            # 已确认投递后，核对原轮次时可能再次中断。观察连接只能补充中断原因，不能覆盖原执行证据。
+            if "outcome_unknown" in known:
+                for gap in gaps:
+                    if gap not in known:
+                        known.append(gap)
+                self.store.upsert_result(job_id, gaps=known)
+                return
+        self.store.upsert_result(job_id, attempt_id=attempt_id, gaps=gaps, **initial)
 
     # ------------------------------------------------------------------
     # 客户端协议
@@ -2033,7 +2046,7 @@ class Service(JobControls):
                 sess = self.store.get_session(srt.session_id)
                 if sess and not sess.get("frozen_reason"):
                     self.store.update_session(srt.session_id, frozen_reason=state, frozen_job_id=job_id)
-                self.store.upsert_result(
+                self._save_unknown_result(
                     job_id,
                     attempt_id=art.attempt_id,
                     text=text,

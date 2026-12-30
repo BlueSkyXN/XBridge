@@ -442,6 +442,73 @@ class DisconnectedResults(XBTestCase):
         self.assertEqual(len(x.business("codex")), 3)
         self.assertEqual(len(x.business("agy")), 1)
 
+    def test_repeated_crashes_before_reconcile_commit_keep_the_original_attempt(self):
+        x = self.x
+        for kind in ("delegation", "toolResult"):
+            with self.subTest(kind=kind):
+                j, before, _, _ = self.disconnect({"native_item": {**DELEGATION, "kind": kind}})
+                shared = kind == "delegation"
+                self.assertIsNone(before["text"])
+                self.assertEqual("shared_turn" in before["gaps"], shared)
+                for i in range(2):
+                    x.stop_service(force=False)
+                    x.start_service("crash_before_terminal_commit")
+                    cmd = ("submit", "codex", "--reconcile", j, "--request-id", f"crash-{j}-{i}", "--json")
+                    self.assertEqual(x.cli(*cmd).data["effect"], "reconciling")
+                    self.assertEqual(x.service.wait(8), 86)
+                    self.assertEqual("shared_turn" in x.result(j)["gaps"], shared)
+                    x.start_service()
+                    st = x.wait_state(j, {"outcome_unknown"})
+                    self.assertEqual(st["session_frozen"]["job_id"], j)
+                    self.assertEqual(st["attempt_id"], before["attempt_id"])
+                    r = x.result(j)
+                    self.assertEqual("shared_turn" in r["gaps"], shared)
+                    self.assertEqual(r["gaps"].count("service_restarted"), 1)
+                    self.assertEqual(r["evidence"], before["evidence"])
+                    self.assertTrue(x.cli(*cmd).data["replayed"])
+                result = self.check_again(j, "finish-" + j)
+                self.assertEqual(result["gaps"], ["shared_turn"] if shared else [])
+                self.assertEqual(result["completeness"], "partial" if shared else "complete")
+                args = {"extra": ("--handoff", j), "request_id": "send-" + j}
+                hand = x.submit("agy", "review", **args, expect_ok=not shared)
+                if shared:
+                    self.assertError(hand, "wrong_target")
+                else:
+                    x.wait_state(hand.data["job_id"], {"completed"})
+                    self.assertTrue(x.submit("agy", "review", **args).data["replayed"])
+        self.assertEqual(len(x.business("codex")), 2)
+        self.assertEqual(len(x.business("agy")), 1)
+
+    def test_stopping_an_observer_cannot_clear_a_known_delegation(self):
+        x = self.x
+        for controlled in (False, True):
+            with self.subTest(controlled=controlled):
+                j, before, path, data = self.disconnect({"native_item": {**DELEGATION, "kind": "delegation"}})
+                turn, = data["turns"]
+                # 核对连接只看见原输入，委派和最终答复暂时都不在历史中。
+                pending = dict(turn, items=turn["items"][:1], status="inProgress", completedAt=None)
+                path.write_text(json.dumps({**data, "turns": [pending]}))
+                self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                x.wait_state(j, {"running"})
+                if controlled:
+                    self.assertError(x.cli("service", "stop", "--json"), "session_busy")
+                    self.assertEqual(x.cli("service", "stop", "--force", "--json").rc, 0)
+                    self.assertEqual(x.service.wait(8), 0)
+                else:
+                    x.service.kill()
+                    x.service.wait(8)
+                x.start_service()
+                x.wait_state(j, {"outcome_unknown"})
+                r = x.result(j)
+                self.assertIn("shared_turn", r["gaps"])
+                self.assertEqual(r["evidence"], before["evidence"])
+                path.write_text(json.dumps(data))
+                result = self.check_again(j, "finish-" + j)
+                self.assertEqual((result["text"], result["completeness"]), ("report", "partial"))
+                self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertEqual(len(x.business("codex")), 2)
+        self.assertFalse(x.business("agy"))
+
     def test_incomplete_history_keeps_disconnected_final_answer_retryable(self):
         x = self.x
         j, before, path, data = self.disconnect(
