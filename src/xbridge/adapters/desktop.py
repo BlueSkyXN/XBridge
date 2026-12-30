@@ -223,7 +223,7 @@ class DesktopHost(CodexHost):
             self._record_terminal(art, turn, message)
 
     async def verify_result(self, art: AttemptRuntime) -> None:
-        """已有实时终态，只查一遍原轮次。核对期间不重新标为执行中。"""
+        """已有待核实的正文，只查一遍原轮次。核对期间不重新标为执行中。"""
         match = await self._find_turn(art)
         if not match or not confirmed_terminal(match[0]):
             raise XBError("engine_protocol_error", "同轮记录尚不完整，请稍后核对原任务。")

@@ -556,8 +556,9 @@ class CodexHost(Host):
         if start is not None:
             if message_text(items[start]) != self.svc.store.get_job(art.job_id)["prompt"]:
                 art.gaps.append("native_input_changed")
-            if len(items) == len(raw):
-                text, gap = select_answer(items[start + 1 :])
+            text, gap = select_answer(items[start + 1 :])
+            if text is not None and gap is None and len(items) != len(raw):
+                gap = "turn_history_unverified"
         tools = [
             {"type": i["type"], "id": i.get("id"), "status": i.get("status")}
             for i in items if i.get("type") in TOOL_TYPES
