@@ -189,7 +189,9 @@ xbridge result JOB_ID [--attempt A] [--json]
 
 `text`：ACP 拼接本轮可见消息，保留有效正文的原始空格和换行。拼接后只有空白字符时，正文为 `null`，正常结束时记录 `empty_reply`。Codex 优先取最后一条 `final_answer`，忽略 `commentary`。只有阶段性答案或未完成的文本流时保留文字并标为 `partial`，缺少阶段字段的旧回复仍可使用。实时、历史补录和桌面执行采用相同规则。
 
-Codex 直接执行时，若已收到最终正文，但终态条目为空且无法核实同轮历史，`result` 会保留正文和 `evidence.source=live`，并在 `gaps` 中标记 `turn_history_unverified`。此时 `native_status=completed`，任务仍为 `outcome_unknown`、`final=false`、`completeness=partial`。`wait` 和 `result` 返回退出码 8，会话暂停派送，`--handoff` 返回 `wrong_target`。
+Codex 已返回最终正文，但终态条目为空且无法核实同轮历史时，`result` 会保留正文和来源，并在 `gaps` 中标记 `turn_history_unverified`。若目标轮次的条目缺少 `type`、类型值不是字符串或仅含空白，首次结算和 `--reconcile` 也按待核实处理。仅从历史中取得的最终答复也会保留。此时即使 `native_status=completed`，任务仍为 `outcome_unknown`、`final=false`、`completeness=partial`。`wait` 和 `result` 返回退出码 8，会话暂停派送，`--handoff` 返回 `wrong_target`。
+
+已确认轮次的 Codex 连接在终态前断开时，已收到的正文也可按原任务继续核对。历史暂时缺少答复时保留原文和来源。标记为 `partial_answer` 的阶段性文字或未完成文本流不能作为最终答复交接。后续历史省略已识别的委派或其他输入时，仍保留 `shared_turn`。
 
 用 `xbridge submit codex --reconcile JOB --request-id CHECK_ID --json` 核对原任务，再查 `wait` 和 `result`。每次核对只查一遍原轮次，不重新派送。记录仍不完整时保留待核实状态，稍后再次核对请换用新的控制请求 ID。只有核实为 `completed` 且 `complete` 后才能交接原正文。
 
@@ -201,7 +203,7 @@ Codex 同一轮若还收到其他用户消息、跨线程委派或自动化任�
 
 待核实期间，若后一次历史漏掉先前未结束的工具，原任务继续保留 `turn_history_unverified`，可稍后再次核对。每个工具都需要同轮、同类型、同 ID 的结束记录。若旧版待核实结果只留下 `tool_calls_unfinished`，没有保存未结束工具的身份，重查时仍保留该缺口，不能交接。
 
-`result` 读取已经保存的判定。升级不会重新结算旧结果，`--handoff` 仍按库中保存的结果和完整性判断。使用旧任务前请核对正文，详见[升级说明](../README.md#从旧版升级)。
+`result` 读取已经保存的判定。升级不会重新结算旧结果，`--handoff` 仍按库中保存的结果和完整性判断。旧版断连时若只留下 `functionCallOutput` 的类型和 ID，原生历史也缺少该条目，重查无法区分委派和普通工具回执。这类结果即使显示 `complete`，交接前也请核对原生轮次和正文，详见[升级说明](../README.md#从旧版升级)。
 
 AGY 1.6.4 在无法选定模型时可能只返回一条执行器初始化失败的警告，仍以 `end_turn` 结束。对仅含这条已知诊断且没有工具调用和用量的单次请求，XBridge 保留原始事件和 `stop_reason`，标记为 `failed`、`engine_unavailable` 和 `missing`，不把警告作为答案交接。
 

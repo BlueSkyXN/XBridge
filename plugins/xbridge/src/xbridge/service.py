@@ -23,7 +23,7 @@ from typing import Any, Iterator
 
 from . import SCHEMA_VERSION, __version__, faults
 from .adapters import HOSTS, AttemptRuntime, Host, NativeTerminal, PendingRequest
-from .adapters.codex import select_answer
+from .adapters.codex import has_item_type, select_answer
 from .adapters.desktop import DesktopHost
 from .adapters.queue_protocol import require_queue
 from .controls import JobControls
@@ -378,7 +378,7 @@ class Service(JobControls):
         sess = self.store.get_session(job["session_id"])
         if sess and not sess.get("frozen_reason"):
             self.store.update_session(job["session_id"], frozen_reason=new_state, frozen_job_id=job_id)
-        self.store.upsert_result(
+        self._save_unknown_result(
             job_id,
             attempt_id=att["attempt_id"],
             completeness="missing",
@@ -391,6 +391,19 @@ class Service(JobControls):
             {"reason": "service_restarted", "delivery": att["delivery"]},
             attempt_id=att["attempt_id"],
         )
+
+    def _save_unknown_result(self, job_id: str, *, attempt_id: str, gaps: list[str], **initial: Any) -> None:
+        previous = self.store.get_result(job_id)
+        if previous and previous["attempt_id"] == attempt_id:
+            known = loads_or(previous["gaps"], [])
+            # 已确认投递后，核对原轮次时可能再次中断。观察连接只能补充中断原因，不能覆盖原执行证据。
+            if "outcome_unknown" in known:
+                for gap in gaps:
+                    if gap not in known:
+                        known.append(gap)
+                self.store.upsert_result(job_id, gaps=known)
+                return
+        self.store.upsert_result(job_id, attempt_id=attempt_id, gaps=gaps, **initial)
 
     # ------------------------------------------------------------------
     # 客户端协议
@@ -1647,12 +1660,16 @@ class Service(JobControls):
                                  acked=bool(att["acked_at"]), native_turn_id=att["native_turn_id"],
                                  client_message_id=job["client_message_id"], queued_submission_id=job["queued_submission_id"],
                                  rpc_id=loads_or(att["rpc_id"], None))
-            live_result = self.store.get_result(jid)
-            if (live_result and live_result["attempt_id"] == art.attempt_id
-                    and "turn_history_unverified" in loads_or(live_result["gaps"], [])):
+            previous = self.store.get_result(jid)
+            if previous and previous["attempt_id"] != art.attempt_id:
+                previous = None
+            prior_gaps = loads_or(previous["gaps"], []) if previous else []
+            has_disconnected_text = bool(
+                previous and previous["text"] and "connection_lost" in prior_gaps and art.acked and art.native_turn_id
+            )
+            pending_result = previous if "turn_history_unverified" in prior_gaps or has_disconnected_text else None
+            if pending_result:
                 await host.verify_result(art)
-            else:
-                live_result = None
         except (XBError, RpcError, ConnectionLost, _CancelledWhileWaiting) as exc:
             state = "outcome_unknown" if job["delivery"] == "acknowledged" else "delivery_unknown"
             with self._tx():
@@ -1667,10 +1684,15 @@ class Service(JobControls):
         art.last_native_mono = time.monotonic()
         srt.active = art
         srt.last_job_id = jid
-        if not live_result:
+        if not pending_result:
             self._spawn(host.observe(art))
         try:
-            await self._finalize(srt, art, await self._await_outcome(art), live_result=live_result)
+            outcome = await self._await_outcome(art)
+            # 断连前可能只收到其他输入，还没有最终正文。后来的历史省略它也不能消除归属缺口。
+            for gap in prior_gaps:
+                if gap in ("shared_turn", "native_input_changed", "late_activity_after_stop") and gap not in art.gaps:
+                    art.gaps.append(gap)
+            await self._finalize(srt, art, outcome, pending_result=pending_result)
         finally:
             srt.active = None
 
@@ -1840,7 +1862,7 @@ class Service(JobControls):
         }
 
     async def _finalize(
-        self, srt: SessionRuntime, art: AttemptRuntime, outcome: tuple[str, Any], *, live_result: dict | None = None
+        self, srt: SessionRuntime, art: AttemptRuntime, outcome: tuple[str, Any], *, pending_result: dict | None = None
     ) -> None:
         kind, payload = outcome
         job_id = art.job_id
@@ -1866,18 +1888,25 @@ class Service(JobControls):
             needs_answer = text is None or answer_gap is not None
             unverified = False
             previous_tools = []
-            if live_result:
-                # 核对的是原答复的归属和完整性，观察连接不是正文来源。
+            saved_evidence = None
+            if pending_result:
+                # 断连时若只有草稿，等同轮最终答复出现后再替换。
                 unverified = needs_answer
-                text, answer_gap = live_result["text"], None
-                previous_tools = loads_or(live_result["tools"], [])
-                # 工具和审批按原尝试重新核对。实时观察到的其他输入或迟到活动不能因历史省略而消失。
-                for gap in loads_or(live_result["gaps"], []):
-                    if gap in ("shared_turn", "native_input_changed", "late_activity_after_stop") and gap not in gaps:
-                        gaps.append(gap)
-                    # 旧记录可能只有缺口，没有未完工具的身份。不能用其他工具的结束记录补证。
-                    if gap == "tool_calls_unfinished" and not any(t.get("status") == "inProgress" for t in previous_tools):
-                        gaps.append(gap)
+                previous_gaps = loads_or(pending_result["gaps"], [])
+                draft = "partial_answer" in previous_gaps
+                if "turn_history_unverified" not in previous_gaps:
+                    # 旧版断连结果未区分草稿与最终答复，只采用同次尝试已结束的消息作证。
+                    recorded = select_answer(
+                        item for kind, item in self.store.item_events_for_attempt(job_id, art.attempt_id)
+                        if kind == "item.completed"
+                    )
+                    draft = recorded != (pending_result["text"], None)
+                previous_tools = loads_or(pending_result["tools"], [])
+                # 旧记录可能只有缺口，没有未完工具的身份。不能用其他工具的结束记录补证。
+                if "tool_calls_unfinished" in previous_gaps and not any(
+                    t.get("status") == "inProgress" for t in previous_tools
+                ):
+                    gaps.append("tool_calls_unfinished")
             elif art.host.protocol == "codex" and term.status == "completed" and not art.from_history and (needs_answer or not items):
                 rec = await art.host.reconcile(art)
                 if not needs_answer:
@@ -1886,6 +1915,8 @@ class Service(JobControls):
                     items = [*items, *rec["tools"]]
                 if needs_answer and rec and rec.get("text") is not None:
                     text, answer_gap = rec["text"], rec.get("gap")
+                    if answer_gap == "turn_history_unverified":
+                        unverified, answer_gap = True, None
                     source = "reconcile"
                     self.attempt_event(art, "result.reconciled", {"method": "thread/read", "items": rec.get("items")}, source="reconcile")
                 elif text is None:
@@ -1893,12 +1924,28 @@ class Service(JobControls):
             elif term.status == "completed" and text is None:
                 gaps.append("empty_reply")
             if art.host.protocol == "codex":
+                # 只核对目标轮次。阶段性答复不能作为待核实的最终正文保存。
+                if term.status == "completed" and not needs_answer and not all(map(has_item_type, items)):
+                    unverified = True
                 # 身份缺失的旧缺口必须保留，不能让后一次快照中的新工具替代它。
-                retain = (unverified or live_result is not None) and "tool_calls_unfinished" not in gaps
+                retain = (unverified or pending_result is not None) and "tool_calls_unfinished" not in gaps
                 unfinished, missing = art.host.check_tools(art, items, previous=previous_tools, retain=retain)
                 unverified = unverified or missing
                 if unfinished and "tool_calls_unfinished" not in gaps:
                     gaps.append("tool_calls_unfinished")
+            if pending_result and (not draft or needs_answer):
+                prior = loads_or(pending_result["evidence"], {})
+                # 实时最终正文保持原样。只有从历史暂存的答复，才让位于同轮核实后选出的显式最终答复。
+                use_verified_final = (
+                    prior.get("source") == "reconcile" and "turn_history_unverified" in previous_gaps
+                    and term.status == "completed" and not unverified and not gaps
+                    and text != pending_result["text"]
+                    and any(m.get("phase") == "final_answer" and m.get("text") == text for m in art.messages.values())
+                )
+                if not use_verified_final:
+                    text = pending_result["text"]
+                    answer_gap = "partial_answer" if draft else None
+                    saved_evidence = prior
             if answer_gap:
                 gaps.append(answer_gap)
             if term.status == "completed":
@@ -1947,7 +1994,7 @@ class Service(JobControls):
                         tools=list(art.tools.values()),
                         permissions=art.permissions,
                         completeness=completeness,
-                        evidence=loads_or(live_result["evidence"], {}) if live_result else self._evidence(art, source),
+                        evidence=saved_evidence or self._evidence(art, source),
                         gaps=gaps,
                         error=term.error,
                     )
@@ -1990,7 +2037,14 @@ class Service(JobControls):
         info = payload if isinstance(payload, dict) else {"reason": str(payload)}
         reason = info.get("reason") if kind == "anomaly" else "connection_lost"
         state = "outcome_unknown" if art.acked else "delivery_unknown"
-        text, _ = self._final_text(art)
+        text, answer_gap = self._final_text(art)
+        gaps = [state, str(reason)]
+        if art.host.protocol == "codex" and art.acked and art.native_turn_id:
+            gaps.extend(art.gaps)
+            if text is not None:
+                if answer_gap:
+                    gaps.append(answer_gap)
+                gaps.append("turn_history_unverified")
         try:
             with self._tx():
                 job = self.store.get_job(job_id)
@@ -2001,7 +2055,7 @@ class Service(JobControls):
                 sess = self.store.get_session(srt.session_id)
                 if sess and not sess.get("frozen_reason"):
                     self.store.update_session(srt.session_id, frozen_reason=state, frozen_job_id=job_id)
-                self.store.upsert_result(
+                self._save_unknown_result(
                     job_id,
                     attempt_id=art.attempt_id,
                     text=text,
@@ -2009,7 +2063,7 @@ class Service(JobControls):
                     permissions=art.permissions,
                     completeness="partial" if text else "missing",
                     evidence=self._evidence(art, "live"),
-                    gaps=[state, str(reason)],
+                    gaps=gaps,
                 )
                 self.store.append_event(job_id, f"job.{state}", {"reason": reason, **info}, attempt_id=art.attempt_id)
         except StorageFailed:

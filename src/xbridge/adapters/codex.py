@@ -104,6 +104,11 @@ def _delivered_prompt(item: dict) -> bool:
     ) and envelope("codex_delegation", "source_thread_id", "input")
 
 
+def has_item_type(item: Any) -> bool:
+    """要求非空类型名，保留对新类型的兼容。"""
+    return isinstance(item, dict) and isinstance(item.get("type"), str) and bool(item["type"].strip())
+
+
 def message_text(item: dict) -> str | None:
     parts = item.get("content", item.get("input", []))
     if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict) or parts[0].get("type") != "text":
@@ -535,12 +540,11 @@ class CodexHost(Host):
         if len(matches) != 1:
             return None
         turn = matches[0]
-        items = turn.get("items")
-        if (
-            turn.get("status") != "completed" or turn.get("itemsView", "full") != "full"
-            or not isinstance(items, list) or not all(isinstance(i, dict) and isinstance(i.get("type"), str) for i in items)
-        ):
+        raw = turn.get("items")
+        if turn.get("status") != "completed" or turn.get("itemsView", "full") != "full" or not isinstance(raw, list):
             return None
+        # 缺类型时不能用本次回读确认正文，但同轮已识别的其他输入和工具状态仍须保留。
+        items = [item for item in raw if has_item_type(item)]
         self._record_inputs(art, items)
         # 轮次存在时条目也可能尚未同步。旧版原消息可缺 clientId，仍需核对原文和其后的答复。
         start = next((
@@ -553,6 +557,8 @@ class CodexHost(Host):
             if message_text(items[start]) != self.svc.store.get_job(art.job_id)["prompt"]:
                 art.gaps.append("native_input_changed")
             text, gap = select_answer(items[start + 1 :])
+            if text is not None and gap is None and len(items) != len(raw):
+                gap = "turn_history_unverified"
         tools = [
             {"type": i["type"], "id": i.get("id"), "status": i.get("status")}
             for i in items if i.get("type") in TOOL_TYPES
