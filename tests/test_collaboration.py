@@ -396,9 +396,10 @@ class DesktopQueue(XBTestCase):
 class DirectControls(XBTestCase):
     def _pending_answer(self, mode, item, *live_steps):
         x = self.x
-        marker = x.sim_state["codex"] / "next_thread_read"
-        marker.parent.mkdir(exist_ok=True)
-        marker.write_text(mode)
+        if mode is not None:
+            marker = x.sim_state["codex"] / "next_thread_read"
+            marker.parent.mkdir(exist_ok=True)
+            marker.write_text(mode)
         j = x.job("codex", x.script(
             {"empty_items": True}, *live_steps, {"native_item": item, "terminal_only": True},
             {"say": "live report", "phase": "final_answer"},
@@ -419,6 +420,98 @@ class DirectControls(XBTestCase):
         self.assertEqual(r["evidence"]["native_turn_id"], st["native_turn_id"])
         self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
         return j, r
+
+    def test_untyped_history_stays_pending_until_the_same_turn_is_verifiable(self):
+        x = self.x
+        item = {"id": "build", "status": "inProgress"}
+        for started in (False, True):
+            with self.subTest(started=started):
+                steps = [{"tool_open": {"id": "build"}}] if started else []
+                j, before = self._pending_answer(None, item, *steps)
+                self.assertEqual("tool_calls_unfinished" in before["gaps"], started)
+                path = x.sim_state["codex"] / "sessions" / (before["evidence"]["native_session_id"] + ".json")
+                data = json.loads(path.read_text())
+                turn, = data["turns"]
+                self.assertEqual(turn["items"][1], item)
+                x.stop_service(force=False)
+                x.start_service()
+                # 重查完全相同的缺类型条目，或根本没有同轮记录，都不能解除冻结。
+                for label, turns in [("same", [turn]), ("absent", [])]:
+                    path.write_text(json.dumps({**data, "turns": turns}))
+                    cmd = ("submit", "codex", "--reconcile", j, "--request-id", label + j, "--json")
+                    self.assertEqual(x.cli(*cmd).data["effect"], "reconciling")
+                    st = x.wait_state(j, {"completed", "outcome_unknown"})
+                    self.assertEqual(st["state"], "outcome_unknown")
+                    self.assertEqual(st["session_frozen"]["job_id"], j)
+                    self.assertTrue(x.cli(*cmd).data["replayed"])
+                    self.assertEqual(x.result(j), before)
+                    self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+
+                # 原轮次已补齐工具结束记录。其他轮次的残缺条目不影响本次核对。
+                turn["items"][1].update(type="mcpToolCall", status="completed")
+                turn["items"][-1]["text"] = "history only"
+                data["turns"].append({**turn, "id": "other", "items": [item]})
+                path.write_text(json.dumps(data))
+                self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                self.assertEqual(x.wait_state(j, {"completed", "outcome_unknown"})["state"], "completed")
+                result = x.result(j)
+                self.assertEqual((result["text"], result["evidence"]), (before["text"], before["evidence"]))
+                self.assertEqual(result["completeness"], "complete")
+                self.assertEqual(result["tools"][0]["status"], "completed")
+                h = x.job("agy", "check", extra=("--handoff", j))
+                x.wait_state(h, {"completed"})
+        self.assertEqual(len(x.business("codex")), 2)
+        self.assertEqual(len(x.business("agy")), 2)
+
+    def test_untyped_item_does_not_hide_known_gaps_in_the_same_turn(self):
+        x = self.x
+        for item, gap in [
+            ({"type": "mcpToolCall", "id": "build", "status": "inProgress"}, "tool_calls_unfinished"),
+            ({"type": "userMessage", "clientId": "other", "content": []}, "shared_turn"),
+        ]:
+            with self.subTest(gap=gap):
+                j, before = self._pending_answer(None, {"id": "unknown"}, {"native_item": item, "terminal_only": True})
+                self.assertIn(gap, before["gaps"])
+                path = x.sim_state["codex"] / "sessions" / (before["evidence"]["native_session_id"] + ".json")
+                data = json.loads(path.read_text())
+                del data["turns"][0]["items"][1:-1]
+                path.write_text(json.dumps(data))
+                self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                x.wait_state(j, {"completed", "outcome_unknown"})
+                self.assertIn(gap, x.result(j)["gaps"])
+                self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertFalse(x.business("agy"))
+
+    def test_malformed_type_cannot_verify_a_live_or_recovered_answer(self):
+        x = self.x
+        for value in (None, 42, "", " \t"):
+            with self.subTest(value=value):
+                self._pending_answer(None, {"id": "unknown", "type": value})
+        draft = x.job("codex", x.script(
+            {"native_item": {"id": "unknown"}, "terminal_only": True}, {"say": "draft", "phase": "partial_answer"},
+        ))
+        self.assertEqual(x.wait_state(draft, {"completed", "outcome_unknown"})["state"], "completed")
+        self.assertEqual(x.result(draft)["gaps"], ["partial_answer"])
+        self.assertError(x.submit("agy", "check", extra=("--handoff", draft), expect_ok=False), "wrong_target")
+        for crash in (False, True):
+            with self.subTest(crash=crash):
+                if crash:
+                    x.stop_service(force=False)
+                    x.start_service("crash_before_terminal_commit")
+                j = x.job("codex", x.script(
+                    {"native_item": {"id": "unknown"}, "terminal_only": True},
+                    {"say": "report", "phase": "final_answer"},
+                ))
+                if crash:
+                    self.assertEqual(x.service.wait(8), 86)
+                    x.start_service()
+                    self.assertEqual(x.cli("submit", "codex", "--reconcile", j, "--json").data["effect"], "reconciling")
+                self.assertEqual(x.wait_state(j, {"completed", "outcome_unknown"})["state"], "outcome_unknown")
+                r = x.result(j)
+                self.assertEqual((r["text"], r["completeness"]), ("report", "partial"))
+                self.assertIn("turn_history_unverified", r["gaps"])
+                self.assertError(x.submit("agy", "check", extra=("--handoff", j), expect_ok=False), "wrong_target")
+        self.assertFalse(x.business("agy"))
 
     def test_unverified_live_answer_rechecks_original_input_and_tools(self):
         x = self.x

@@ -23,7 +23,7 @@ from typing import Any, Iterator
 
 from . import SCHEMA_VERSION, __version__, faults
 from .adapters import HOSTS, AttemptRuntime, Host, NativeTerminal, PendingRequest
-from .adapters.codex import select_answer
+from .adapters.codex import has_item_type, select_answer
 from .adapters.desktop import DesktopHost
 from .adapters.queue_protocol import require_queue
 from .controls import JobControls
@@ -1893,6 +1893,9 @@ class Service(JobControls):
             elif term.status == "completed" and text is None:
                 gaps.append("empty_reply")
             if art.host.protocol == "codex":
+                # 只核对目标轮次。阶段性答复不能作为待核实的最终正文保存。
+                if term.status == "completed" and not needs_answer and not all(map(has_item_type, items)):
+                    unverified = True
                 # 身份缺失的旧缺口必须保留，不能让后一次快照中的新工具替代它。
                 retain = (unverified or live_result is not None) and "tool_calls_unfinished" not in gaps
                 unfinished, missing = art.host.check_tools(art, items, previous=previous_tools, retain=retain)

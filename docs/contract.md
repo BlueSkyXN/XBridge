@@ -189,7 +189,7 @@ xbridge result JOB_ID [--attempt A] [--json]
 
 `text`：ACP 拼接本轮可见消息，保留有效正文的原始空格和换行。拼接后只有空白字符时，正文为 `null`，正常结束时记录 `empty_reply`。Codex 优先取最后一条 `final_answer`，忽略 `commentary`。只有阶段性答案或未完成的文本流时保留文字并标为 `partial`，缺少阶段字段的旧回复仍可使用。实时、历史补录和桌面执行采用相同规则。
 
-Codex 直接执行时，若已收到最终正文，但终态条目为空且无法核实同轮历史，`result` 会保留正文和 `evidence.source=live`，并在 `gaps` 中标记 `turn_history_unverified`。此时 `native_status=completed`，任务仍为 `outcome_unknown`、`final=false`、`completeness=partial`。`wait` 和 `result` 返回退出码 8，会话暂停派送，`--handoff` 返回 `wrong_target`。
+Codex 已返回最终正文，但终态条目为空且无法核实同轮历史时，`result` 会保留正文和来源，并在 `gaps` 中标记 `turn_history_unverified`。若目标轮次的条目缺少 `type`、类型值不是字符串或仅含空白，首次结算和 `--reconcile` 也按待核实处理。此时 `native_status=completed`，任务仍为 `outcome_unknown`、`final=false`、`completeness=partial`。`wait` 和 `result` 返回退出码 8，会话暂停派送，`--handoff` 返回 `wrong_target`。
 
 用 `xbridge submit codex --reconcile JOB --request-id CHECK_ID --json` 核对原任务，再查 `wait` 和 `result`。每次核对只查一遍原轮次，不重新派送。记录仍不完整时保留待核实状态，稍后再次核对请换用新的控制请求 ID。只有核实为 `completed` 且 `complete` 后才能交接原正文。
 
