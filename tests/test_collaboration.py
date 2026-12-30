@@ -597,6 +597,37 @@ class DisconnectedResults(XBTestCase):
         self.assertEqual(len(x.business("codex")), 1)
         self.assertEqual(len(x.business("agy")), 1)
 
+    def test_verified_final_answer_supersedes_a_provisional_history_reply(self):
+        x = self.x
+        j = x.job("codex", x.script(
+            {"hidden": True},
+            {"native_item": {"id": "a", "type": "agentMessage", "text": "A"}},
+            {"native_item": {"id": "b", "phase": "final_answer", "text": "B"}},
+        ))
+        st = x.wait_state(j, {"outcome_unknown"})
+        before = x.result(j)
+        self.assertEqual((before["text"], before["evidence"]["source"]), ("A", "reconcile"))
+        self.assertIn("turn_history_unverified", before["gaps"])
+        self.assertEqual(self.check_again(j, "still-incomplete"), before)
+        self.assertError(x.submit("agy", "review", extra=("--handoff", j), expect_ok=False), "wrong_target")
+
+        x.stop_service(force=False)
+        path = x.sim_state["codex"] / "sessions" / (st["native_session_id"] + ".json")
+        data = json.loads(path.read_text())
+        # 原轮次、输入、两条消息的次序和正文不变，只补齐第二条的类型。
+        data["turns"][0]["items"][-1]["type"] = "agentMessage"
+        path.write_text(json.dumps(data))
+        x.start_service()
+        result = self.check_again(j, "verified")
+        self.assertEqual((result["completeness"], result["evidence"]["source"]), ("complete", "reconcile"))
+        self.assertEqual(result["evidence"]["native_turn_id"], st["native_turn_id"])
+        self.assertEqual(result["attempt_id"], before["attempt_id"])
+        h = x.job("agy", "review", extra=("--handoff", j))
+        x.wait_state(h, {"completed"})
+        sent, = x.business("agy")
+        self.assertEqual((result["text"], json.loads(sent["text"].splitlines()[1])["result"]), ("B", "B"))
+        self.assertEqual(len(x.business("codex")), 1)
+
 
 class DirectControls(XBTestCase):
     def _pending_answer(self, mode, item, *live_steps):

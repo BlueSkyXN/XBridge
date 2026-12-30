@@ -1890,7 +1890,7 @@ class Service(JobControls):
             previous_tools = []
             saved_evidence = None
             if pending_result:
-                # 原最终正文只核对归属。断连时若只有草稿，等同轮最终答复出现后再替换。
+                # 断连时若只有草稿，等同轮最终答复出现后再替换。
                 unverified = needs_answer
                 previous_gaps = loads_or(pending_result["gaps"], [])
                 draft = "partial_answer" in previous_gaps
@@ -1901,10 +1901,6 @@ class Service(JobControls):
                         if kind == "item.completed"
                     )
                     draft = recorded != (pending_result["text"], None)
-                if not draft or needs_answer:
-                    text = pending_result["text"]
-                    answer_gap = "partial_answer" if draft else None
-                    saved_evidence = loads_or(pending_result["evidence"], {})
                 previous_tools = loads_or(pending_result["tools"], [])
                 # 旧记录可能只有缺口，没有未完工具的身份。不能用其他工具的结束记录补证。
                 if "tool_calls_unfinished" in previous_gaps and not any(
@@ -1937,6 +1933,19 @@ class Service(JobControls):
                 unverified = unverified or missing
                 if unfinished and "tool_calls_unfinished" not in gaps:
                     gaps.append("tool_calls_unfinished")
+            if pending_result and (not draft or needs_answer):
+                prior = loads_or(pending_result["evidence"], {})
+                # 实时最终正文保持原样。只有从历史暂存的答复，才让位于同轮核实后选出的显式最终答复。
+                use_verified_final = (
+                    prior.get("source") == "reconcile" and "turn_history_unverified" in previous_gaps
+                    and term.status == "completed" and not unverified and not gaps
+                    and text != pending_result["text"]
+                    and any(m.get("phase") == "final_answer" and m.get("text") == text for m in art.messages.values())
+                )
+                if not use_verified_final:
+                    text = pending_result["text"]
+                    answer_gap = "partial_answer" if draft else None
+                    saved_evidence = prior
             if answer_gap:
                 gaps.append(answer_gap)
             if term.status == "completed":
