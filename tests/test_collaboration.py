@@ -394,7 +394,7 @@ class DesktopQueue(XBTestCase):
 
 
 class DisconnectedResults(XBTestCase):
-    def disconnect(self, *steps):
+    def disconnect(self, *steps, legacy=False):
         x = self.x
         prompt = x.script(*steps, {"exit": 7})
         j = x.job("codex", prompt, extra=("--route", "direct"))
@@ -402,6 +402,12 @@ class DisconnectedResults(XBTestCase):
         before = x.result(j)
         self.assertIn("connection_lost", before["gaps"])
         x.stop_service(force=False)
+        if legacy:
+            # 只在本次临时库中模拟旧版断连时未保存核实标记的未决结果。
+            with closing(sqlite3.connect(x.home / "xbridge.db")) as db, db:
+                gaps = ["outcome_unknown", "connection_lost"]
+                db.execute("UPDATE results SET gaps=? WHERE job_id=?", (json.dumps(gaps), j))
+            before = x.result(j)
         path = x.sim_state["codex"] / "sessions" / (st["native_session_id"] + ".json")
         data = json.loads(path.read_text())
         turn = DesktopQueue.turn(st["client_message_id"], st["native_turn_id"], "report", prompt=prompt)
@@ -552,12 +558,8 @@ class DisconnectedResults(XBTestCase):
         final = {"native_item": {"type": "agentMessage", "phase": "final_answer", "text": "report"}}
         for step, text, source in [(final, "report", "live"), ({"say": "draft"}, "draft", "reconcile")]:
             with self.subTest(text=text):
-                j, before, path, data = self.disconnect(step)
+                j, before, path, data = self.disconnect(step, legacy=True)
                 x.stop_service(force=False)
-                # 旧版断连结果只标记了断连原因，已结束的消息仍能从同次尝试的事件判定。
-                with closing(sqlite3.connect(x.home / "xbridge.db")) as db, db:
-                    gaps = ["outcome_unknown", "connection_lost"]
-                    db.execute("UPDATE results SET gaps=? WHERE job_id=?", (json.dumps(gaps), j))
                 turn = data["turns"][0]
                 answer = turn["items"].pop()
                 path.write_text(json.dumps(data))
@@ -571,6 +573,38 @@ class DisconnectedResults(XBTestCase):
                 r = self.check_again(j, "ready-" + j)
                 self.assertEqual((r["text"], r["evidence"]["source"], r["completeness"]), ("report", source, "complete"))
         self.assertEqual(len(x.business("codex")), 2)
+
+    def test_watch_keeps_old_disconnect_evidence_after_recheck(self):
+        x = self.x
+        item = {**DELEGATION, "id": "out-1", "kind": "toolResult"}
+        j, before, path, data = self.disconnect(
+            {"native_item": item},
+            {"native_item": {"type": "agentMessage", "phase": "final_answer", "text": "live"}},
+            legacy=True,
+        )
+        self.assertNotIn("turn_history_unverified", before["gaps"])
+        turn, = data["turns"]
+        answer = turn["items"].pop()
+        path.write_text(json.dumps(data))
+        pending = self.check_again(j, "input-only")
+        self.assertEqual((pending["state"], pending["text"]), ("outcome_unknown", "live"))
+        self.assertIn("turn_history_unverified", pending["gaps"])
+
+        # 重查会更新结果中的缺口。主控仍可通过同次尝试的原始事件定位断连前的条目。
+        events = [e for e in x.events(j) if e["attempt_id"] == before["attempt_id"]]
+        lost, = [e for e in events if e["kind"] == "job.outcome_unknown" and e["data"].get("reason") == "connection_lost"]
+        output, = [e for e in events if e["kind"] == "item.completed" and e["data"]["type"] == "functionCallOutput"]
+        self.assertLess(output["seq"], lost["seq"])
+        self.assertEqual((output["source"], output["data"]["id"]), ("live", item["id"]))
+        self.assertEqual(pending["evidence"]["native_turn_id"], turn["id"])
+
+        # 原生同轮补齐普通回执，历史显示的文字与实时终稿不同。
+        turn["items"].extend([item, answer])
+        path.write_text(json.dumps(data))
+        result = self.check_again(j, "confirmed")
+        self.assertEqual((result["completeness"], result["text"]), ("complete", "live"))
+        self.assertEqual(result["evidence"], before["evidence"])
+        self.assertEqual(len(x.business("codex")), 1)
 
     def test_history_only_final_answer_survives_an_untyped_sibling(self):
         x = self.x
