@@ -12,7 +12,7 @@ XBridge 是同一 macOS 用户下的本地服务。主控端 A 通过 CLI 提交
 | 被控端 B | AGY 走 ACP v1，Codex 直接执行走 App Server 稳定 API。Codex 原生队列在独立的观察连接上启用实验能力 |
 | 推理与凭据 | 引擎按当前账号和配置与模型服务通信。XBridge 通过 stdio 交付任务，原生客户端负责认证 |
 | 会话来源 | 管理本服务创建、分支或显式指定的原生会话。桌面保留当前轮次的写权，XBridge 只向原生队列提交后续输入 |
-| 访问边界 | `--access full`（默认）：引擎按完整权限运行，可写文件、执行命令；`--access read-only`：写入被阻断（实测：Codex 沙箱拒绝，AGY 的权限请求被挂起或拒绝），读取不受限。两档都不代答用户问题 |
+| 访问边界 | `--access full`（默认）允许写文件、执行命令。`--access read-only` 依赖引擎沙箱和审批限制写入，隔离效果按档案验证。两档都可能读取工作区外文件，都不代答用户问题 |
 | 未提供 | Claude Code 或 ZCode 被控端、MCP 服务、接管外部正在执行的轮次、Shared Server、Remote Control、跨机恢复、动态审批、LaunchAgent |
 
 ## 2. 进程与所有权
@@ -45,14 +45,14 @@ XBridge 是同一 macOS 用户下的本地服务。主控端 A 通过 CLI 提交
 | 进程组织 | 默认 `process_mode: per_session`，可配置为 `shared`。ACP 同会话的后续独立任务换用专属连接并恢复原生会话 | 防止仅带会话 ID 的旧消息串入下一轮 |
 | 原生进程上限 | `limits.max_engine_processes`，默认 4。新会话需要新进程且已达上限时，先提前释放最久未用的空闲会话（之后可冷恢复，关闭原因记为 `capacity:…`）；没有可释放的就停在 `opening` 等待，并记录 `engine.waiting_capacity`，等待中可撤回 | 实测每个空闲进程常驻约 130–240 MB；没有隔离证据时限制并发 |
 | Codex 线程参数 | `approvalPolicy: never`；`sandbox` 按访问级别取 `sandbox_by_access`（full → `danger-full-access`，read-only → `read-only`）；建线程和恢复后核对引擎回报的实际值，不一致就拒绝派送 | 不依赖用户全局配置；无人值守时不产生审批 |
-| AGY 权限请求 | full：XBridge 自动选“允许一次”（不选 allow_always，避免把规则写进用户设置），记录 `permission.auto_allowed`；read-only：进程按 `args_by_access` 加 `--sandbox` 启动，权限请求按 `policy.permission` 挂起或拒绝 | 实测 AGY 1.5.30 不带 `--sandbox` 时写文件和终端命令不发权限请求，read-only 必须带它 |
+| AGY 权限请求 | full 下，XBridge 对收到的工具权限请求自动选“允许一次”，记录 `permission.auto_allowed`。AGY 自行批准的操作可能不会请求 XBridge。read-only 默认加 `--sandbox`，权限请求按 `policy.permission` 挂起或拒绝 | 不同权限分开启动进程。只读命令混入 `--dangerously-skip-permissions` 时，在受理和启动引擎前拒绝。配置预览与派送使用相同的参数组合规则 |
 | 进程与访问级别 | 原生进程按（引擎、档案、访问级别）区分，不同访问级别的会话不共用进程 | 启动参数可能不同 |
 | 访问级别与会话 | 会话的访问级别由第一个任务决定，用不同级别续接报 `binding_mismatch` | 同一原生会话不在两种权限之间切换 |
 | 隔离门槛 | 仅对 `read-only`：档案 `isolation_verified: false` 时拒绝提交，除非显式传 `--accept-unverified-isolation` | `full` 不承诺边界，无需门槛 |
 
 ### 桌面协同
 
-已有 Codex 线程的原生客户端保留执行权。首次指定允许 full 的持久线程时，自动模式直接使用原生队列。恢复自己管理的线程时，仅当原生端明确返回已有写入者、允许 full 且未固定模型时切换。指定 direct 时遇到占用直接失败。在桌面队列里执行时，模型、权限、工具和审批由原生客户端控制。
+Codex 原生队列只传输入，沿用桌面端的模型、思考强度、权限和工具。自动模式下，只有允许 full 且未固定模型和强度时才可排队。符合条件的首次指定持久线程默认走队列，恢复自己管理的线程则只在原生端明确返回已有写入者时切换。指定 direct 或固定了模型、强度时，遇到占用就停止派送。重启后仅对尚未发送的任务重查档案，已投递的消息仍按原编号核对。
 
 ```text
 已持久化的请求

@@ -416,9 +416,15 @@ class Sim:
 
     def thread_response(self, tid: str, data: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
         sandbox = self.sandbox_override or SANDBOX.get(p.get("sandbox") or "", "workspaceWrite")
+        override = os.path.join(self.state_dir, "effort_override")
+        effort = (p.get("config") or {}).get("model_reasoning_effort")
+        if os.path.exists(override):
+            with open(override) as f:
+                effort = f.read() or None
         return {
             "thread": self.thread_obj(tid, data),
             "model": p.get("model", "sim-model"),
+            "reasoningEffort": effort,
             "modelProvider": "sim",
             "cwd": data["cwd"],
             "approvalPolicy": p.get("approvalPolicy") or "on-request",
@@ -843,6 +849,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--protocol", choices=["acp", "codex"], required=False)
     parser.add_argument("--sandbox", action="store_true", help="accepted like agy acp --sandbox; recorded in the start log")
+    parser.add_argument("--dangerously-skip-permissions", action="store_true", help="record only, never execute a tool")
     parser.add_argument("--state-dir")
     parser.add_argument("--no-resume", action="store_true", help="ACP: advertise load but not resume")
     parser.add_argument("--resume-fails", action="store_true", help="ACP: advertise resume but fail it like AGY's -32603")

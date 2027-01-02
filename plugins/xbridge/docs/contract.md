@@ -26,7 +26,9 @@ xbridge doctor [ENGINE] [--profile P] [--handshake | --plan submit|resume|deskto
 
 每个引擎报告发现路径、版本、上次握手、`operations` 和最近一次打开会话时记录的 `last_session`。模型列表缺失时为 null。`--plan` 预览适配器路径，实际模型和原生接口能力在派送时核对。
 
-`doctor codex --plan desktop --json` 用当前档案的 Codex CLI 在临时目录导出实验协议，不启动服务，不创建或修改对话。读取 `engines.codex.desktop` 判断能力，退出码 0 表示检查已完成。
+`doctor agy --plan submit --json` 在 `engines.agy.access_flags` 下分别列出当前档案的文件配置 `configured` 和运行中服务已加载的配置 `service`。每份按 `full` 和 `read-only` 返回 `sandbox`、`skip_permissions` 两个布尔值，只表示启动参数中检测到的开关，不包含完整命令，也不能证明实际隔离效果。服务未启动、无法连接或无法报告该档案时，`service` 为 null，结合顶层 `service.running` 和引擎的 `gaps` 判断。两份配置不同时，先等现有任务结束，再重启服务并复查。
+
+`doctor codex --plan desktop --json` 用当前档案的 Codex CLI 在临时目录导出实验协议，不启动服务，不创建或修改对话。读取 `engines.codex.desktop` 判断能力，退出码 0 表示检查已完成。`status` 描述协议兼容性。另看 `profile_requires_direct`，为 true 时档案固定了模型或思考强度，即使协议兼容也不能通过桌面队列发送。
 
 | `status` | 含义 |
 |---|---|
@@ -51,14 +53,14 @@ xbridge submit ENGINE (--cwd DIR | --resume JOB_OR_SESSION | --native-session ID
 | `--cwd` | 新会话的工作区，按 realpath 规范化并保存。显式指定 `--resume`、`--native-session`、`--fork` 或 `--handoff` 时，空字符串或纯空白 ID 返回 `invalid_argument`，不会按工作区新建任务 |
 | `--resume` | 在某个任务（`job_…`）或会话（`ses_…`）所在的会话上继续。引擎、档案、工作区和访问级别必须一致，否则返回 `binding_mismatch` |
 | `--profile` | 默认 `default`。Codex 直接执行可用内置 `questions` 档案。两者共享原生线程，已绑定线程须使用原档案，换档案重新指定 `--native-session` 会返回 `binding_mismatch`。自定义同名档案优先 |
-| `--native-session` | 目标原生会话 ID，必须提供匹配的工作区。首次指定 Codex 持久线程且允许 full 时，默认交给原生队列 |
-| `--route` | auto 默认新会话直接运行，已交给桌面的任务续聊时沿用原生队列。直接管理的 Codex 线程在恢复时报 active writer 时，允许 full 且未固定模型才可转入原生队列。direct 限定直接执行，desktop 限定已有 Codex 线程 |
-| `--model` | 新会话或交接可指定精确模型 ID。Codex 分页查询 model/list 并核对线程回报，AGY 对照会话提供的模型列表选取。已选模型随直接会话绑定 |
+| `--native-session` | 目标原生会话 ID，必须提供匹配的工作区。首次指定 Codex 持久线程且允许 full 时，未固定模型或思考强度的档案默认走原生队列 |
+| `--route` | auto 默认新会话直接运行。已交给桌面的任务续聊时沿用原生队列。直接管理的 Codex 线程在恢复时报 active writer 时，允许 full 且未固定模型和思考强度才可转入队列。direct 限定直接执行，desktop 限定已有 Codex 线程。已固定模型或强度时显式选择 desktop 会返回 `binding_mismatch` |
+| `--model` | 新会话或交接可指定目标引擎的精确模型 ID，省略时沿用目标端设置。Codex 分页查询 model/list 并核对线程回报，AGY 对照会话提供的模型列表选取。已选模型随直接会话绑定。XBridge 没有通用的思考强度参数 |
 | `--fork` | 从已完成任务创建独立原生分支，保留引擎、档案、访问级别和工作区。Codex 截止到目标轮，AGY 仅从会话当前末端分支 |
 | `--handoff` | 在目标工作区新建会话，将完整可见结果作为 JSON 参考数据附在新任务正文前。受理时和写入前都核对来源。若排队期间来源降级，目标任务为 `rejected / not_sent`，错误码 `wrong_target` |
 | `--take-control --expect-epoch N` | 当前控制代次为 N 时原子取得控制权 |
-| `--access` | `full`（默认）：引擎按完整权限运行，工具权限请求由 XBridge 自动批准一次；`read-only`：写入被阻断。续接时必须与会话一致，否则 `binding_mismatch` |
-| `--accept-unverified-isolation` | 仅对 `read-only`：允许对 `isolation_verified: false` 的档案提交 |
+| `--access` | `full`（默认）允许写文件和执行命令，直接执行时 XBridge 对收到的工具权限请求自动批准一次。`read-only` 使用引擎沙箱并限制写入，隔离效果取决于档案和引擎。续接时必须与会话一致，否则 `binding_mismatch` |
+| `--accept-unverified-isolation` | 仅对 `read-only`：允许对隔离尚未验证的档案提交。只有 JSON 布尔值 `true` 表示已验证，字符串和数字均按未验证处理。此选项不能跳过沙箱、权限开关或模型约束 |
 
 交接资料随第一条业务输入发送。若目标线程已经建立，交接正文却在投递前被撤回或拒绝，排队的后续任务会以 `resume_failed` 结束，之后按任务 ID、会话 ID 或原生 ID 继续也会被拒绝。交接续聊需要目标引擎确认接收（`delivery=acknowledged`）。放弃未知结果可以解冻会话，不能补充接收证据。投递未知时先核对目标线程，避免重复发送。
 
@@ -73,7 +75,9 @@ xbridge submit ENGINE (--cwd DIR | --resume JOB_OR_SESSION | --native-session ID
 }
 ```
 
-`replayed: true` 表示本次是重复请求，返回的是原任务的当前状态；如果原任务因服务重启处于 `hold`，重复请求会释放它。
+`replayed: true` 表示本次是重复请求，返回原任务的当前状态。服务重启后，尚未派送的任务可能处于 `hold`。用原请求 ID 和原内容恢复时，服务按当前档案重查隔离条件。若只读档案尚未验证，本次请求仍需显式传入 `--accept-unverified-isolation` 才能释放任务。已投递任务只返回回执。
+
+新提交和释放 `hold` 时，服务会比较磁盘和启动时加载的档案。若本次访问级别的沙箱、AGY 免确认开关或 Codex 固定模型、强度发生变化，返回 `binding_mismatch`。只读任务还会比较隔离验证标记。旧服务无法执行这些检查时，新 CLI 返回 `service_unavailable`。先用 `status --request-id` 核对原请求，处理完已有任务，再用当前 CLI 重启服务。
 
 ### 控制原任务
 
@@ -303,7 +307,8 @@ xbridge cancel JOB_ID [--request-id R] [--attempt A] [--take-control --expect-ep
 - `idle.codex_release_s` 限定 Codex 空闲保留时间，取它与通用 `session_release_s` 的较小值。通用值设为 0 时关闭定时释放。
 - `queue_poll_s` 是观察间隔。只有队列和历史都找不到目标消息才开始计算 `queue_missing_s`，等待超时后保留未知状态。已在队列里的消息不因等待时间长而自动重发。
 - `engines.<name>.profiles.<profile>`：与引擎配置深合并，通过 `--profile` 选择。
-- `engines.<name>.args_by_access`：按访问级别追加到启动命令的参数。AGY 默认 `read-only` 追加 `--sandbox`（不带它时 AGY 不为写入发权限请求）。
+- Codex 档案的 `thread.model`、`thread.config.model` 或 `thread.config.model_reasoning_effort` 有值时只走直接执行。例如在已有档案的 `thread.config` 里设置 `"model_reasoning_effort": "high"`。显式选择或会话已绑定的模型优先，否则两处模型设置须一致。新建、恢复和分支时，若目标端未确认所选模型或强度，任务以 `binding_mismatch` 和 `not_sent` 结束。已发送到原生队列的消息仍可回查。
+- `engines.<name>.args_by_access` 按访问级别追加启动参数，每档使用字符串数组。AGY 的 `read-only` 必须启用 `--sandbox`，默认已添加。只有在允许工具免确认执行的环境中，才将 `engines.agy.args_by_access.full` 设为 `["--dangerously-skip-permissions"]`。不要加在共用的 `command` 中。若 AGY 只读命令缺少沙箱或 ACP 只读命令启用了免确认开关，提交时返回 `permission_denied`，已受理的任务在派送前也会重查。允许未验证的隔离不能跳过这项检查。
 - `engines.agy.session.mode`：默认 `default`（AGY 1.5.30 在该模式下对写文件和终端命令发权限请求）。新建或恢复 ACP 会话后用 `session/set_mode` 切换到该模式；引擎未提供该模式时任务失败，不会发送任务。设为 `null` 则沿用引擎自己的默认模式。
 - 前台服务、自动拉起的服务以及 `doctor` 启动引擎命令时，只继承固定环境变量（`HOME`、`PATH`、`USER`、`LANG` 等）和 `service_env_passthrough` 中列出的变量。后者作用于所有引擎，仅填写需要共享的变量名。档案的 `engines.<name>.env` 可以单独覆盖或删除变量，值为 `null` 时删除。
 - 旧配置的 `limits.stderr_tail_bytes` 不再生效。握手失败时仅保留错误码与 stderr 字节数等诊断信息。已存在的状态库记录保持原样。

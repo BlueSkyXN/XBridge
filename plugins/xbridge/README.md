@@ -2,20 +2,26 @@
 
 XBridge 让一个客户端通过统一的本机命令行，无头控制另一个客户端。例如，Claude Code 可以让 AGY 分析项目，再把它的最终回复交给 Codex 复核。主控端退出后，后台服务继续持有原生连接，稍后可以按任务 ID 取回结果。
 
+**先核对当前会话能做什么。** 新开对话、调用子代理或给已有会话发消息，优先使用当前客户端提供的对应工具。需要跨端执行，或当前工具缺少所需的回执和恢复能力时，再用 XBridge。已发送的任务按原 ID 查回，避免在另一个入口重复执行。
+
 ## 谁能控制谁
 
 | 客户端 | 主控端 A，发起任务 | 被控端 B，执行任务 |
 |---|---|---|
 | Claude Code | 通过 XBridge 插件和 Skill 调用 | 未提供 Claude Code 引擎 |
 | Codex | 通过 XBridge 插件和 Skill 调用 | `codex`，通过 Codex App Server 执行 |
-| Google Antigravity CLI（AGY） | 未提供专用插件 | `agy`，通过 `agy acp` 执行 |
+| Google Antigravity CLI（AGY） | 可用本机 CLI，插件需由 AGY 安装器转换并核对 Skill | `agy`，通过 `agy acp` 执行 |
 | ZCode | 未提供专用插件 | 未提供 ZCode 引擎 |
 
 主控端也可以是能运行本机 CLI、访问 XBridge 服务并读取 JSON 的脚本或其他应用。`submit ENGINE` 的 `ENGINE` 填被控端名称，内置值为 `codex` 和 `agy`。例如，Claude Code 调用 `xbridge submit codex …` 时，任务由 Codex 执行。
 
+在 Codex 桌面端，先看对话和子代理工具。Claude Code 的 Agent、AGY 的 Swarm 和 ZCode 的会话控制各有可操作的对象，具体以当前入口、身份和工具权限为准。能派新任务时，仍需单独核实能否继续指定对话或停止当前轮。详见 [Skill 的入口选择](skills/xbridge/SKILL.md#先选入口)。
+
+新委派优先沿用当前模型，思考强度单独选择。核对宿主的角色和默认配置。跨端调用省略 `--model` 时由目标引擎选模型。Codex 直接执行可以从[档案](docs/contract.md#配置)传入思考强度，桌面排队沿用桌面端设置。固定了模型或强度的任务遇到其他客户端持有写锁时会停止派送。
+
 **直接执行**用 `--route direct`，适合需要跟踪进度、回答业务问题、插话、取消或续聊的无头任务。**桌面排队**仅适用于已有的 Codex 持久线程，XBridge 把下一条消息加入原生队列并跟踪结果。当前轮次由桌面客户端控制，需要插话或停止时在桌面端操作。
 
-直接使用原生客户端时，由你在该客户端处理会话和交互。通过 XBridge，主控端可以用相同的任务 ID 查询进度、断线接回和核对投递状态，也可以跨引擎交接一条完整的最终回复。原生登录、模型调用和工具执行仍由被控端负责。交接不包含整段历史，也不提供桌面界面遥控。
+同一目录可以有多个会话，续聊要核对会话 ID。若 Codex 报 `active writer`，回到持有该线程的客户端操作，或等它释放后再续接。主控端可按任务 ID 查询进度和投递状态。跨引擎交接只传一条完整的最终回复，不包含整段历史。原生登录、模型调用和工具执行仍由被控端负责，XBridge 不提供桌面界面遥控。
 
 ## 使用前须知
 
@@ -24,6 +30,7 @@ XBridge 让一个客户端通过统一的本机命令行，无头控制另一个
 - `doctor` 检查环境，`submit` 派单或控制任务，`status` 查看状态，`wait` 等待一个或多个任务，`watch` 查看事件流，`result` 取回结果，`cancel` 取消任务。
 - `doctor ENGINE --plan ACTION` 预览协议路径。Codex 桌面队列依赖实验性 `thread/queue/*`，可能需要在原生客户端打开线程或继续已暂停的队列。投递结果不明确时暂停后续派送，避免重复执行。
 - 访问级别默认 `full`，被委派的 Agent 可改文件和执行命令。限制写入时显式使用 `--access read-only`。两个引擎都可能读取工作区外文件，未验证隔离的档案还需要显式允许。桌面队列沿用原生线程设置，不能承接只读任务。
+- 需要 AGY 自行批准工具操作时，只在 [`args_by_access.full`](docs/contract.md#配置) 配置免确认参数。用 `doctor agy --plan submit --json` 查看两档启动参数和运行中服务的差异。旧版未提供 `access_flags` 时，不能靠 `full` 判断 AGY 是否收到了免确认参数。
 - 在沙箱里运行的调用端（例如 Codex 的只读模式）需要服务在沙箱外启动，并放行状态目录下的 Unix Socket。
 
 ## 环境要求
@@ -194,7 +201,7 @@ Claude Code 和 Codex 默认共用 `~/.xbridge` 下的服务和状态库。**v0.
 
 1. 暂停两个宿主的新提交，用原版本 `xbridge status --all` 检查任务。待活动任务和队列处理完后执行 `xbridge service stop`。若返回 `session_busy`，先处理剩余任务，避免强停。
 2. 将共用状态目录的插件和 CLI 一起切换到同一套代码，重新打开宿主会话。确认 `xbridge wait --help` 能显示用法，`xbridge submit --help` 列出了 `--respond`，再用新版 `xbridge service start` 启动服务。
-3. 用 `xbridge doctor --json` 检查服务和 `store.schema_version`。若本地帮助里有 `wait`，执行时却返回 `unknown operation 'wait'`，检查旧宿主是否又启动了旧服务，按上面步骤重新切换。
+3. 用 `xbridge doctor --json` 检查服务和 `store.schema_version`。同样显示 `0.2.0` 的旧服务可能缺少派送检查。新 CLI 此时会拒绝提交并返回 `service_unavailable`。先按原请求 ID 核对已有任务，再按上面步骤切换。若本地帮助里有 `wait`，执行时却返回 `unknown operation 'wait'`，也要检查旧宿主是否又启动了旧服务。
 
 升级保留已结算的结果及其完整性标记。旧版可能把 Codex 进度消息、同轮混入其他任务的回答或 AGY 空白回复记为 `complete`，这些记录仍可能通过 `--handoff`。交接旧任务前，请用 `xbridge result JOB --json` 核对正文。若同一轮还有其他输入，请先回到原生线程确认回答归属。旧版通过 `--reconcile` 找回的结果还可能缺少问答取消或审批拒绝记录，请用 `xbridge watch JOB --no-follow` 核对原事件。
 

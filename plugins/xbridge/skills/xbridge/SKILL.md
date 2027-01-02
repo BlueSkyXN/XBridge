@@ -1,11 +1,30 @@
 ---
 name: xbridge
-description: "从 Claude Code 或 Codex 用 XBridge 无头调用本机 AGY 或 Codex，等待任务、跟踪进度、回答业务问题、插话、续聊或取消。也可向已有的 Codex 桌面线程排队、分支和跨引擎交接。"
+description: "跨客户端调用本机 AGY 或 Codex，或跟进已有 XBridge 任务。当前客户端能直接开对话、调用子代理或续聊时优先用原生工具。需要跨端交接、断线接回或核对排队投递时使用 XBridge。"
 ---
 
 # XBridge 委派
 
-你在当前宿主中担任主控端。`ENGINE` 填被控端名称，内置目标为 `codex`（Codex App Server）和 `agy`（Antigravity CLI）。例如，从 Claude Code 委派给 Codex 用 `submit codex`。若用户要求把 Claude Code 或 ZCode 作为被控端，说明插件未内置该目标。XBridge 服务持有原生会话，提交后可以退出，之后按任务 ID 接回。
+## 先选入口
+
+先分清要开独立对话、派临时子代理、追加下一轮，还是改动当前轮。已发送或投递不明时，回原入口按会话、任务或请求 ID 查回，别换入口重发。同一会话只用一个发送方。能读历史或排队，也可能无法插话或停止，后两项找持有当前轮的客户端。
+
+新任务先核对当前会话实际提供的工具和权限。原生入口能完成所需操作就优先用它。
+
+| 当前客户端 | 优先检查 |
+|---|---|
+| Codex | 桌面端的对话工具可用于另开、读取或续办指定对话。临时分工看原生子代理工具。CLI 和桌面端暴露的工具可能不同。 |
+| Claude Code | 临时分工看 Agent，已有后台任务按原 ID 跟进。先核实能否联系指定会话，别把新子代理当作原对话。 |
+| AGY | 先看当前 Agent View 可管理的会话和可用的 Swarm 操作。其他终端的活动轮由原执行方控制。 |
+| ZCode | 核对当前可用的会话操作，如 `ReadSession`、`CreateSession`、`SendToSession`。给子代理发消息用 `SendMessage`。 |
+
+跨客户端、原生工具缺少所需功能或用户点名 XBridge 时，再检查插件能否执行。`ENGINE` 填目标客户端，内置仅支持 `agy` 和 `codex`。遇到拒绝授权、写锁或目标不支持时，说明受限的操作，别改用高权限或另开任务绕过。工作区通过启动参数指定，启动后核对实际路径，在正文写路径不会切换目录。
+
+### 模型和思考强度
+
+新委派默认沿用当前模型，思考强度按任务单独选择。核对宿主的继承规则、角色配置和实际生效的模型。只有用户指定时才换模型或按额度调度，范围限于本次要求。不要按工作区或余额自动分配模型。
+
+跨端时用目标引擎提供的精确模型 ID。省略 `--model` 会使用目标端设置，无法保证和主控相同。若目标不提供指定模型或强度，先说明缺口。已有会话沿用原绑定。
 
 ## 从插件运行
 
@@ -21,9 +40,10 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --help
 
 1. 定一个本会话专用的身份 ID，例如 `claude-<会话标识>`，记下来。**之后每条 xbridge 命令都写成 `xbridge --client-id ID <子命令> …`**，`--client-id` 必须放在子命令前面。请求去重、按请求 ID 查任务和控制权都按这个身份划分；每条命令都在新 shell 里执行，`export` 的环境变量不会保留，所以不要依赖它。
 2. 运行 `xbridge --client-id ID doctor ENGINE --json`，ENGINE 为 `agy` 或 `codex`。`engines.ENGINE.discovered` 为 false 时，把 `gaps` 里的提示转告用户并停止。
-3. 默认 `--access full` 允许写文件和执行命令。只做阅读和分析时加 `--access read-only`，并注意两个引擎都可能读取工作区外文件。续接同一会话要保持原访问级别。桌面排队使用原生线程的权限和模型，仅适用于允许完整权限的任务。
+3. 默认 `--access full` 允许改文件和执行命令。只读任务加 `--access read-only`。两档都可能读取工作区外文件。续接要保持原访问级别。桌面排队沿用原生线程的权限和模型，仅适用于允许完整权限的任务。
 4. 用 `read-only` 时，如果档案的 `isolation_verified` 为 false，提交会返回 `isolation_unverified`；只有用户在本次对话里明确同意后，才加 `--accept-unverified-isolation`。
-5. 你在沙箱里运行时（例如 Codex 的只读或工作区写入模式），不能自己拉起服务，默认也连不上服务的 Socket。报错里有 `denied` 或 `cannot prepare` 时，把错误的 `next` 原样转告用户：服务要在沙箱外用 `xbridge service start` 启动，调用方沙箱要放行状态目录下的 Unix Socket。
+5. AGY 的 `doctor` 若返回 `engines.agy.access_flags`，按档案核对配置和在运行的服务。只读应为 `sandbox=true`、`skip_permissions=false`。设置有冲突或无法确认所需权限时停止提交，见[启动参数](../../docs/contract.md#doctor)。工具免确认时仍需把业务问题交给用户。
+6. 沙箱可能阻止启动服务或连接 Socket。报错里有 `denied` 或 `cannot prepare` 时，转告用户错误的 `next`。若须在沙箱外启动服务，还需允许调用方连接状态目录下的 Unix Socket。
 
 ## 2. 提交
 
@@ -39,10 +59,12 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --help
 
 ### 选择发到哪里
 
-- 新的无头任务使用 `--route direct`。先确认引擎、工作区和已有任务的准确 ID。可用 `doctor ENGINE --plan desktop|steer|respond|fork|handoff --json` 查看路径。只在用户指定模型时给新会话加 `--model MODEL_ID`。
+- 新的无头任务使用 `--route direct`。用 `--cwd` 指定目标工作区，单独用 `--prompt-file` 传正文。可用 `doctor ENGINE --plan desktop|steer|respond|fork|handoff --json` 查看路径。
+- 新会话或交接可用 `--model MODEL_ID`。XBridge 没有通用的 `--effort`。AGY 若按思考强度提供不同模型 ID，选对应的完整 ID。用本任务的 `session.opened` 事件核对引擎回报的模型。若没有回报，注明未核实。`doctor` 中的 `last_session` 可能属于别的任务。
 - 希望 Codex 通过原生工具中途提问时，可为新的直接执行任务加 `--profile questions`，并在任务正文中写明需要确认的决定。续聊沿用原档案。AGY 默认支持固定选项问答。
-- 桌面排队前查看 `doctor codex --plan desktop --json` 中的 `engines.codex.desktop`。若 `status` 为 `incompatible` 或 `unavailable`，告知用户具体缺口，停止提交。自定义启动器的 `unverified` 需要以派送前的实际检查为准。编辑、提至队首或撤回前留意 `controls` 中对应的能力。
-- 向已有 Codex 对话追加下一轮，用 `submit codex --native-session THREAD_ID --cwd DIR --route desktop`，加上正文、唯一请求 ID 和 `--json`。桌面持有当前轮时，当前轮的插话和停止交给桌面处理。
+- Codex 直接执行可用已有档案的 `thread.config.model_reasoning_effort` 指定强度。先核对模型支持的值。桌面排队不接受这项设置。
+- 桌面排队前查看 `doctor codex --plan desktop --json` 中的 `engines.codex.desktop`。使用档案时给预检和提交传同一 `--profile`。若 `profile_requires_direct=true` 或 `status` 为 `incompatible`、`unavailable`，说明缺口，停止提交。自定义启动器的 `unverified` 以派送前的实际检查为准。编辑、提至队首或撤回前核对 `controls` 中对应的能力。
+- 通过 XBridge 向已有 Codex 对话追加下一轮，用 `submit codex --native-session THREAD_ID --cwd DIR --route desktop`，加上正文、唯一请求 ID 和 `--json`。若用户要求只读或更换模型，先说明与桌面排队的冲突，不自行换线程或放宽权限。
 - 独立分支用 `submit ENGINE --fork JOB`。Codex 复制到指定轮，AGY 从当前会话分支。跨引擎用 `submit ENGINE --handoff JOB --cwd DIR`，只带所选已完成任务的最终可见回复。先检查内容和授权范围。两者都要提供新任务正文。
 - 升级后旧结果沿用当时的完整性标记。交接前按第 4 节核对正文和来源，排除空白和仅有进度的消息。交接任务若在发送前被拒绝或撤回，先核对来源和投递状态，原生线程 ID 本身不能证明交接已完成。
 
@@ -117,9 +139,9 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --client-id ID submit ENGINE --resume
 | 修改等待中的输入 | `--edit JOB --prompt-file F` | 替换该条正文 |
 | 提至队首 | `--promote JOB` | 不带正文。只在明确要求插队时用，检查是否影响桌面已有消息 |
 | 修正正在执行的任务 | `--steer JOB --prompt-file F` | Codex 加 `--expect-turn TURN_ID`。AGY 返回 written 后继续观察原任务，可能到下一步才采纳 |
-| 人工接手空闲会话 | `--release JOB` | 不带正文，等待任务结束再释放 |
+| 人工接手空闲会话 | `--release JOB` | 不带正文，等待任务和队列结束再释放。收到 `detached` 后在目标客户端核实能否续接 |
 
-控制结果为 `unknown` 时不要改为排队或换新请求 ID。核对原任务事件和原生线程，说明缺口。
+`--take-control` 只转交 XBridge 内的控制权，不能释放另一个原生客户端持有的写锁。控制结果为 `unknown` 时不要改为排队或换新请求 ID。核对原任务事件和原生线程，说明缺口。
 
 ## 6. 取消
 
@@ -140,12 +162,12 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --client-id ID cancel JOB --request-i
 | `session_frozen` 不为空 | 该会话暂停派送。按 `session_frozen.job_id` 处理对应任务。未知状态遵循本表 `delivery_unknown` / `outcome_unknown` 的规则。已终态时先核对异常，确认后执行 `cancel` 表示已知悉，解冻后仍以实际完整性为准 |
 | `not_controller` / `stale_controller` | 会话由别的调用端控制。只有用户明确要求接手时，才加 `--take-control --expect-epoch N`，N 取自 `status` 的 `controller.epoch` |
 | `auth_required` | 让用户在终端里用引擎自己的 CLI 登录。XBridge 不代为登录 |
-| `request_conflict` | 同一请求 ID 已用于不同内容。确认是不是新任务；是的话换新 ID |
+| `request_conflict` | 同一请求 ID 已用于不同内容。确认是新任务后再换新 ID |
 | `storage_failure`、`service_unavailable` | 停止提交，把错误的 `next` 转告用户 |
 
 ## 8. 不要做
 
-- 不要为同一件事另外直接启动 `agy`、`codex`，也不要读写 `~/.xbridge` 里的数据库。所有操作都走 `xbridge` 命令。
+- 已交给 XBridge 的任务通过 `xbridge` 命令管理。不要为同一件事另外直接启动 `agy`、`codex`，也不要读写 `~/.xbridge` 里的数据库。
 - 不要在用户没要求时取得控制权、放弃未知任务或加 `--accept-unverified-isolation`。
 - 用户要求“只看不改”时，必须加 `--access read-only`。
 - 不要把 `watch` 断开、观察超时或 CLI 退出当作任务失败。

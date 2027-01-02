@@ -27,7 +27,10 @@ from .adapters.codex import has_item_type, select_answer
 from .adapters.desktop import DesktopHost
 from .adapters.queue_protocol import require_queue
 from .controls import JobControls
-from .config import ACCESS_LEVELS, DEFAULT_ACCESS, Paths, engine_profile, load_config
+from .config import (
+    ACCESS_LEVELS, DEFAULT_ACCESS, Paths, agy_access_flags, command_for_access,
+    codex_pins, dispatch_settings, engine_profile, load_config,
+)
 from .errors import XBError
 from .rpc import ConnectionLost, RpcError
 from .store import ACTIVE_STATES, CANCELLING, TERMINAL_STATES, UNKNOWN_STATES, Store
@@ -38,6 +41,20 @@ log = logging.getLogger("xbridge.service")
 
 STOP_EVENTS = {f"job.{s}" for s in TERMINAL_STATES} | {f"job.{s}" for s in UNKNOWN_STATES}
 NATIVE_STATE = {"completed": "completed", "cancelled": "cancelled"}
+
+
+def _route_for_model(route: str, pcfg: dict[str, Any], model: str | None) -> str:
+    thread_model, config_model, effort = codex_pins(pcfg)
+    if not model and thread_model and config_model and thread_model != config_model:
+        raise XBError("binding_mismatch", "thread.model and thread.config.model disagree")
+    if not (model or thread_model or config_model or effort):
+        return route
+    if route == "desktop":
+        raise XBError(
+            "binding_mismatch", "the native queue cannot apply the selected model or reasoning effort",
+            next_step="use the owning client or wait until the thread is available for direct execution",
+        )
+    return "direct"
 
 
 class StorageFailed(Exception):
@@ -138,6 +155,7 @@ class Service(JobControls):
             "ping": self._op_ping,
             "submit": self._op_submit,
             "submit_v2": self._op_submit,
+            "submit_v3": self._op_submit,
             "control": self._op_control,
             "cancel": self._op_cancel,
             "status": self._op_status,
@@ -476,6 +494,24 @@ class Service(JobControls):
         return {"instance_id": self.instance_id, "pid": os.getpid(), "version": __version__}
 
     # -- 提交 -------------------------------------------------------------
+    def _submission_profile(self, engine: str, profile: str, access: str, accept_unverified: bool) -> dict:
+        pcfg = engine_profile(self.cfg, engine, profile)
+        current = engine_profile(load_config(self.paths), engine, profile)
+        if dispatch_settings(pcfg, access) != dispatch_settings(current, access):
+            raise XBError(
+                "binding_mismatch", "the service and configuration file disagree on this profile's dispatch settings",
+                stage="accept", next_step="finish pending jobs, restart the service and verify the profile with doctor",
+            )
+        if access == "read-only" and not pcfg["isolation_verified"] and not accept_unverified:
+            raise XBError(
+                "isolation_unverified",
+                f"the isolation boundary of {engine}/{profile} has not been verified",
+                stage="accept",
+                next_step="verify the profile (acceptance B07) and set isolation_verified, "
+                "or pass --accept-unverified-isolation for a sample workspace",
+            )
+        return pcfg
+
     async def _op_submit(self, client_id: str, a: dict[str, Any]) -> dict[str, Any]:
         self._require_writable()
         validate_target_ids(a)
@@ -484,6 +520,7 @@ class Service(JobControls):
         profile = a.get("profile") or "default"
         prompt = a.get("prompt") if isinstance(a.get("prompt"), str) else ""
         access = a.get("access") or DEFAULT_ACCESS
+        accept_unverified = a.get("accept_unverified_isolation") is True
         resume = a.get("resume")
         claim = a.get("native_session")
         route = a.get("route", "direct")
@@ -519,10 +556,11 @@ class Service(JobControls):
         with self._tx():
             cmd = self.store.get_command(client_id, request_id)
             if cmd is not None:
-                receipt, wake = self._replay_submit(cmd, dig, request_id)
+                receipt, wake = self._replay_submit(cmd, dig, request_id, accept_unverified)
             else:
                 self._validate_submit(engine, prompt, access, resume, claim, take, expect, workspace)
-                pcfg = engine_profile(self.cfg, engine, profile)
+                pcfg = self._submission_profile(engine, profile, access, accept_unverified)
+                command_for_access(pcfg, access)
                 if branch:
                     parent = self.store.get_job(parent_id)
                     if not parent or parent["state"] != "completed":
@@ -542,15 +580,6 @@ class Service(JobControls):
                         self._validate_submit(engine, prompt, access, resume, claim, take, expect, workspace)
                 if route == "desktop" and (not (resume or claim) or pcfg["protocol"] != "codex" or access != "full"):
                     raise XBError("binding_mismatch", "desktop requires a persistent Codex target with --access full")
-                # 隔离门槛只针对 read-only：full 本身不承诺任何边界。
-                if access == "read-only" and not pcfg.get("isolation_verified") and not a.get("accept_unverified_isolation"):
-                    raise XBError(
-                        "isolation_unverified",
-                        f"the isolation boundary of {engine}/{profile} has not been verified",
-                        stage="accept",
-                        next_step="verify the profile (acceptance B07) and set isolation_verified, "
-                        "or pass --accept-unverified-isolation for a sample workspace",
-                    )
                 resume_of = None
                 if resume:
                     sess, resume_of = self._resolve_resume(str(resume))
@@ -610,10 +639,7 @@ class Service(JobControls):
                 job_id = new_id("job")
                 if model:
                     self.store.db.execute("INSERT INTO session_models(session_id,model) VALUES(?,?)", (sess["session_id"], model))
-                if self.store.selected_model(sess["session_id"]) or (pcfg.get("thread") or {}).get("model"):
-                    if route == "desktop":
-                        raise XBError("binding_mismatch", "native queue uses the desktop model; this session pins a model")
-                    route = "direct"
+                route = _route_for_model(route, pcfg, self.store.selected_model(sess["session_id"]))
                 if route == "auto":
                     previous = self.store.session_jobs(sess["session_id"])
                     if pcfg["protocol"] != "codex" or access != "full" or not (resume or claim):
@@ -701,7 +727,9 @@ class Service(JobControls):
         if workspace is not None and not os.path.isdir(workspace):
             raise XBError("invalid_argument", f"workspace {workspace!r} is not a directory", stage="accept")
 
-    def _replay_submit(self, cmd: dict[str, Any], dig: str, request_id: str) -> tuple[dict[str, Any], str | None]:
+    def _replay_submit(
+        self, cmd: dict[str, Any], dig: str, request_id: str, accept_unverified: bool,
+    ) -> tuple[dict[str, Any], str | None]:
         if cmd["action"] != "submit" or cmd["digest"] != dig:
             raise XBError(
                 "request_conflict",
@@ -714,6 +742,7 @@ class Service(JobControls):
         assert job is not None
         wake = None
         if job["state"] == "queued" and job.get("hold_reason"):
+            self._submission_profile(job["engine"], job["profile"], job["access"], accept_unverified)
             self.store.update_job(job["job_id"], hold_reason=None)
             self.store.append_event(job["job_id"], "job.released", {"hold": job["hold_reason"], "request_id": request_id})
             job = self.store.get_job(job["job_id"])
@@ -1166,6 +1195,17 @@ class Service(JobControls):
 
     async def _op_service_info(self, client_id: str, a: dict[str, Any]) -> dict[str, Any]:
         hosts = []
+        agy_profile = a.get("agy_profile")
+        flags = None
+        if isinstance(agy_profile, str):
+            # doctor 看到的配置文件可能比服务启动时新，也可能多出一个新档案。
+            try:
+                agy = engine_profile(self.cfg, "agy", agy_profile)
+            except XBError:
+                pass
+            else:
+                if agy["protocol"] == "acp":
+                    flags = agy_access_flags(agy)
         for host in self.hosts.values():
             hosts.append(
                 {
@@ -1188,6 +1228,7 @@ class Service(JobControls):
             "started_at": self.started_at,
             "storage": {"status": "failed" if self.storage_failed else "ok", "error": self.storage_failed},
             "hosts": hosts,
+            **({"agy_access_flags": flags} if agy_profile is not None else {}),
             "active_attempts": [s.active.job_id for s in self.sessions.values() if s.active],
             "observers": sum(len(v) for v in self.observers.values()),
         }
@@ -1489,11 +1530,13 @@ class Service(JobControls):
                 self._check_session_origin(sess, dispatch=True)
             pcfg = engine_profile(self.cfg, job["engine"], job["profile"])
             job["model"] = self.store.selected_model(job["session_id"])
+            # 服务重启后，尚未派送的旧任务可能遇到已修改的档案。已投递的回查另走观察路径。
+            job["route"] = _route_for_model(job["route"], pcfg, job["model"])
         except XBError as exc:
             self._fail_before_send(job_id, exc)
             return
         with self._tx():
-            self.store.update_job(job_id, state="opening")
+            self.store.update_job(job_id, state="opening", route=job["route"])
             self.store.append_event(job_id, "job.opening", {})
         srt.opening_job = job_id
         try:
@@ -1529,6 +1572,9 @@ class Service(JobControls):
         await self._run_attempt(srt, host, job_id)
 
     async def _ensure_host(self, srt: SessionRuntime, pcfg: dict[str, Any], job: dict[str, Any]) -> Host:
+        # 恢复已排队的旧任务时，按本次服务配置重新检查权限，不能只依赖首次受理。
+        access = job["access"]
+        pcfg = {**pcfg, "command": command_for_access(pcfg, access)}
         observe = job["route"] == "desktop" or job["state"] == "reconciling"
         # ACP 更新只有 sessionId。跨任务换连接并恢复原 ID，旧进程的迟到事件不能进入新任务。
         # 同一任务内的插话仍使用原连接。共享宿主上其它会话保持运行。
@@ -1547,10 +1593,6 @@ class Service(JobControls):
         mode = "shared" if observe else pcfg.get("process_mode") or "per_session"
         if fresh_acp:
             mode = "per_session"
-        access = job["access"]
-        extra = list((pcfg.get("args_by_access") or {}).get(access) or [])
-        if extra:
-            pcfg = {**pcfg, "command": [*pcfg["command"], *[a for a in extra if a not in pcfg["command"]]]}
         # 不同访问级别的会话不共用原生进程：启动参数可能不同。
         key = f"{pcfg['engine']}:{pcfg['profile']}:{access}"
         if observe:
@@ -1631,11 +1673,22 @@ class Service(JobControls):
             self.emit(job_id, "session.opened", {"mode": mode, "native_session_id": native_id, **info})
         try:
             if job["state"] != "reconciling":
-                if job.get("model") and info.get("model") != job["model"]:
+                thread_model, config_model, effort = codex_pins(host.pcfg)
+                model = job.get("model") or thread_model or config_model
+                if model and info.get("model") != model:
                     raise XBError("binding_mismatch", "the engine did not select the requested model")
+                if effort and info.get("reasoningEffort") != effort:
+                    raise XBError("binding_mismatch", "the engine did not confirm the requested reasoning effort")
                 host.configure_check(info, job["access"])
-        except XBError:
-            host.unregister(native_id)
+        except XBError as exc:
+            # 直接线程此时已成功打开，单删本机路由会让共享进程继续占用原生写锁。
+            if host.protocol == "codex" and not host.queue_only and host.sessions.get(native_id) is srt:
+                outcome = await host.release_session(native_id)
+                if outcome == "unsubscribe_error":
+                    exc.details["release"] = outcome
+                    exc.next_step = "check whether the native thread is still open before resuming it"
+            else:
+                host.unregister(native_id)
             srt.attached = False
             raise
         srt.attached = True

@@ -197,8 +197,17 @@ def cmd_submit(args, client: ServiceClient) -> int:
     }
     if not args.request_id and not args.json:
         sys.stderr.write(f"request id: {request_id}\n")
-    # 老服务不能把新控制参数忽略后误作一个普通任务。
-    data = client.call("control" if control else "submit_v2", payload, autostart=True)
+    # 同一版本号的旧服务也可能缺少派送检查。不能回退到旧操作或代替用户重启服务。
+    try:
+        data = client.call("control" if control else "submit_v3", payload, autostart=True)
+    except XBError as exc:
+        if not control and exc.code == "invalid_argument" and exc.message == "unknown operation 'submit_v3'":
+            raise XBError(
+                "service_unavailable", "the running service cannot verify submission settings",
+                next_step="check existing jobs by request id, finish pending work, then restart with the current CLI",
+                ids={"request_id": request_id},
+            ) from exc
+        raise
     if args.json:
         _print_json(data)
     else:
@@ -436,6 +445,8 @@ def cmd_doctor(args, client: ServiceClient, cfg: dict[str, Any]) -> int:
     for name, e in data["engines"].items():
         status = "found" if e["discovered"] else "missing"
         print(f"engine {name}: {status} {e.get('path') or ''} version={e.get('version')} baseline={e.get('baseline_version')} handshake={e['handshake']['status']}")
+        if "access_flags" in e:
+            _human(e, ("access_flags",))
         if args.plan:
             _human(e, ("plan", "desktop", "last_session"))
         for gap in e["gaps"]:
