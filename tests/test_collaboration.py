@@ -85,6 +85,27 @@ class DesktopQueue(XBTestCase):
             any(r["method"] in ("thread/resume", "turn/start", "thread/queue/start") for r in self.x.sim_log("codex"))
         )
 
+    def test_changed_profile_stops_new_submissions_but_preserves_queued_receipt(self):
+        x = self.x
+        j = self.submit()
+        st = self.pending(j)
+        path = x.home / "config.json"
+        cfg = json.loads(path.read_text())
+        cfg["engines"]["codex"]["thread"] = {"config": {"model_reasoning_effort": "high"}}
+        path.write_text(json.dumps(cfg))
+        for route in ("auto", "desktop", "direct"):
+            with self.subTest(route=route):
+                r = x.submit("codex", "new", expect_ok=False, extra=(
+                    "--access", "full", "--native-session", self.tid, "--route", route,
+                ))
+                self.assertError(r, "binding_mismatch")
+                self.assertIn("restart", r.data["error"]["next"])
+        self.assertEqual(self.submit(), j)
+        self.consume(st)
+        x.wait_state(j, {"completed"})
+        self.assertEqual(self.submit(), j)
+        self.assertEqual([r["method"] for r in x.business("codex")], ["thread/queue/add"])
+
     def test_cross_process_interrupted_without_end_is_not_final(self):
         j = self.submit()
         st = self.pending(j)
@@ -391,6 +412,150 @@ class DesktopQueue(XBTestCase):
                 else:
                     self.x.wait_state(handoff.data["job_id"], {"completed"})
         self.assertEqual(len(self.x.business("agy")), sum(not shared for _, shared in cases))
+
+
+class CodexProfileRoute(XBTestCase):
+    config = {"engines": {"codex": {"profiles": {
+        "effort": {"thread": {"config": {"model_reasoning_effort": "high"}}},
+        "model": {"thread": {"config": {"model": "sim-model"}}},
+        "mismatch": {"thread": {"config": {"model": "sim-codex"}}},
+        "conflict": {"thread": {"model": "sim-model", "config": {"model": "sim-codex"}}},
+        "ordinary": {},
+    }}}}
+
+    def test_same_named_profile_changes_are_checked_by_value(self):
+        x = self.x
+        path = x.home / "config.json"
+        cfg = json.loads(path.read_text())
+        profiles = cfg["engines"]["codex"]["profiles"]
+        profiles["effort"]["thread"]["config"]["model_reasoning_effort"] = "low"
+        profiles["ordinary"] = profiles["effort"]
+        profiles["model"] = profiles["mismatch"]
+        path.write_text(json.dumps(cfg))
+        for profile, route in (("ordinary", "desktop"), ("ordinary", "auto"), ("model", "direct"), ("effort", "direct")):
+            with self.subTest(profile=profile, route=route):
+                r = x.submit("codex", "keep settings", expect_ok=False, extra=(
+                    "--access", "full", "--native-session", "thr_desktop", "--profile", profile, "--route", route,
+                ))
+                self.assertError(r, "binding_mismatch")
+                self.assertIn("restart", r.data["error"]["next"])
+        self.assertFalse(x.sim_log("codex"))
+
+    def test_direct_checks_profile_model_and_effort_before_turn(self):
+        x = self.x
+        for profile in ("mismatch", "effort"):
+            with self.subTest(profile=profile):
+                if profile == "effort":
+                    (x.sim_state["codex"] / "effort_override").write_text("low")
+                j = x.job("codex", "never send", extra=("--profile", profile, "--route", "direct"))
+                st = x.wait_state(j, {"failed", "completed"})
+                self.assertEqual((st["state"], st["delivery"]), ("failed", "not_sent"))
+                self.assertEqual(st["error"]["code"], "binding_mismatch")
+        self.assertFalse(x.business("codex"))
+
+    def test_conflicting_profile_models_and_explicit_selection(self):
+        x = self.x
+        r = x.submit("codex", "conflict", extra=("--profile", "conflict"), expect_ok=False)
+        self.assertError(r, "binding_mismatch")
+        self.assertFalse(x.sim_log("codex"))
+        j = x.job("codex", "explicit", extra=("--profile", "model", "--model", "sim-codex"))
+        x.wait_state(j, {"completed"})
+        self.assertEqual(len(x.business("codex")), 1)
+
+    def test_resume_and_fork_require_confirmation_of_pinned_effort(self):
+        x = self.x
+        args = ("--profile", "effort", "--route", "direct")
+        j = x.job("codex", "first", extra=args)
+        x.wait_state(j, {"completed"})
+        self.assertEqual(x.cli("submit", "codex", "--release", j, "--json").data["effect"], "detached")
+        (x.sim_state["codex"] / "effort_override").write_text("")
+        for target in ("--fork", "--resume"):
+            with self.subTest(target=target):
+                k = x.job("codex", "do not send", extra=(*args, target, j))
+                st = x.wait_state(k, {"failed", "completed"})
+                self.assertEqual((st["state"], st["delivery"]), ("failed", "not_sent"))
+                self.assertEqual(st["error"]["code"], "binding_mismatch")
+        self.assertEqual(len(x.business("codex")), 1)
+
+    def test_pinned_profile_does_not_fall_back_to_native_queue(self):
+        x = self.x
+        for profile in ("effort", "model"):
+            with self.subTest(profile=profile):
+                flag = x.sim_state["codex"] / "resume_held"
+                flag.unlink(missing_ok=True)
+                args = ("--profile", profile, "--access", "full")
+                j = x.job("codex", x.script({"say": "ok"}), extra=args)
+                x.wait_state(j, {"completed"})
+                self.assertEqual(x.cli("submit", "codex", "--release", j, "--json").data["effect"], "detached")
+                flag.touch()
+                k = x.job("codex", "next", extra=(*args, "--resume", j))
+                st = x.wait_state(k, {"failed", "native_queued"})
+                self.assertEqual((st["state"], st["delivery"]), ("failed", "not_sent"))
+                self.assertEqual(st["error"]["details"]["reason"], "held_by_other_client")
+                self.assertFalse(any(row["method"] == "thread/queue/add" for row in x.business("codex")))
+
+    def test_explicit_desktop_rejects_incompatible_profile(self):
+        for profile in ("effort", "model"):
+            with self.subTest(profile=profile):
+                plan = self.x.cli("doctor", "codex", "--plan", "desktop", "--profile", profile, "--json")
+                engine = plan.data["engines"]["codex"]
+                self.assertTrue(engine["desktop"]["profile_requires_direct"])
+                self.assertTrue(any("native queue" in gap for gap in engine["gaps"]))
+                r = self.x.submit("codex", "keep settings", expect_ok=False, extra=(
+                    "--access", "full", "--native-session", "thr_desktop", "--profile", profile, "--route", "desktop",
+                ))
+                self.assertError(r, "binding_mismatch", 4)
+        self.assertFalse(self.x.sim_log("codex"))
+
+    def test_unsent_desktop_input_rechecks_profile_after_restart(self):
+        x = self.x
+        x.stop_service()
+        x.start_service("crash_after_accept_commit")
+        args = ("--access", "full", "--native-session", "thr_desktop", "--route", "desktop")
+        original = x.submit("codex", "next", request_id="held", extra=args, expect_ok=False)
+        self.assertEqual(x.service.wait(15), 86)
+        self.assertError(original, "service_unavailable")
+        path = x.home / "config.json"
+        cfg = json.loads(path.read_text())
+        cfg["engines"]["codex"]["thread"] = {"config": {"model_reasoning_effort": "high"}}
+        path.write_text(json.dumps(cfg))
+        x.start_service()
+        replay = x.submit("codex", "next", request_id="held", extra=args)
+        self.assertTrue(replay.data["replayed"])
+        st = x.wait_state(replay.data["job_id"], {"failed"})
+        self.assertEqual((st["error"]["code"], st["delivery"]), ("binding_mismatch", "not_sent"))
+        self.assertFalse(x.sim_log("codex"))
+
+
+class SharedCodexProfile(XBTestCase):
+    config = {"engines": {"codex": {
+        "process_mode": "shared", "thread": {"config": {"model_reasoning_effort": "high"}},
+    }}}
+
+    def test_failed_settings_unsubscribe_only_the_opened_thread(self):
+        x = self.x
+        args = ("--access", "full", "--route", "direct")
+        gate = x.gate("pending")
+        a = x.job("codex", x.script({"tool": {"wait_file": str(gate)}}, {"say": "safe"}), extra=args)
+        active = x.wait_state(a, {"running"})["native_session_id"]
+        b = x.job("codex", "first", extra=args)
+        native = x.wait_state(b, {"completed"})["native_session_id"]
+        self.assertEqual(x.cli("submit", "codex", "--release", b, "--json").data["effect"], "detached")
+        (x.sim_state["codex"] / "effort_override").write_text("low")
+        resumed = x.job("codex", "stop", extra=(*args, "--resume", b))
+        new = x.job("codex", "stop", extra=args)
+        for j in (resumed, new):
+            st = x.wait_state(j, {"failed", "completed"})
+            self.assertEqual((st["state"], st["delivery"], st["error"]["code"]), ("failed", "not_sent", "binding_mismatch"))
+        log = x.sim_log("codex")
+        self.assertEqual(len({r["pid"] for r in log if r["method"] == "thread/start"}), 1)
+        releases = [r["session"] for r in log if r["method"] == "thread/unsubscribe"]
+        self.assertCountEqual(releases, [native, native, x.status(new)["native_session_id"]])
+        self.assertNotIn(active, releases)
+        self.assertEqual(x.status(a)["state"], "running")
+        self.assertEqual(len(x.business("codex")), 2)
+        x.release(gate, "go")
+        x.wait_state(a, {"completed"})
 
 
 class DisconnectedResults(XBTestCase):

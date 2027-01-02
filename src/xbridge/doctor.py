@@ -16,7 +16,7 @@ from typing import Any
 from . import SCHEMA_VERSION, __version__
 from .adapters.queue_protocol import DESKTOP_PLAN, desktop_check
 from .client import ServiceClient
-from .config import Paths, engine_profile, native_env
+from .config import Paths, agy_access_flags, engine_profile, native_env, profile_requires_direct
 from .errors import XBError
 from .store import Store
 from .util import loads_or
@@ -72,8 +72,11 @@ def run_doctor(
     else:
         checks.append({"name": "home_permissions", "ok": True, "detail": "not created yet"})
 
+    live_flags = None
     try:
-        info = client.call("service_info", {}, autostart=False)
+        query = {"agy_profile": profile} if engine in (None, "agy") else {}
+        info = client.call("service_info", query, autostart=False)
+        live_flags = info.get("agy_access_flags")
         out["service"] = {"running": True, **{k: info.get(k) for k in ("instance_id", "pid", "version", "started_at", "storage", "hosts", "active_attempts", "observers")}}
     except XBError as exc:
         if exc.code != "service_unavailable":
@@ -115,12 +118,23 @@ def run_doctor(
             "discovered": bool(path),
             "path": path,
             "baseline_version": pcfg.get("baseline_version"),
-            "isolation_verified": bool(pcfg.get("isolation_verified")),
+            "isolation_verified": pcfg["isolation_verified"],
             "acceptance": "not_recorded",
             "operations": _operations(pcfg["protocol"]),
             "last_session": None,
             "gaps": [],
         }
+        if name == "agy" and pcfg["protocol"] == "acp":
+            configured = agy_access_flags(pcfg)
+            entry["access_flags"] = {"configured": configured, "service": live_flags}
+            if out["service"]["running"] and live_flags is None:
+                entry["gaps"].append("running service did not report AGY flags for this profile")
+            elif live_flags is not None and configured != live_flags:
+                entry["gaps"].append("AGY flags changed on disk; finish pending jobs before a service restart")
+            if any(flags["read-only"]["skip_permissions"] for flags in (configured, live_flags) if flags):
+                entry["gaps"].append("read-only conflicts with --dangerously-skip-permissions; use args_by_access.full only")
+            if any(not flags["read-only"]["sandbox"] for flags in (configured, live_flags) if flags):
+                entry["gaps"].append("AGY read-only requires --sandbox in args_by_access.read-only")
         if not path:
             where = "is not executable" if "/" in exe else "not found on PATH"
             entry["gaps"].append(
@@ -138,6 +152,9 @@ def run_doctor(
                 entry["gaps"].append("version differs from the verified baseline; capabilities need a fresh handshake")
         if plan == "desktop" and pcfg["protocol"] == "codex":
             entry["desktop"] = desktop_check(pcfg, path)
+            entry["desktop"]["profile_requires_direct"] = profile_requires_direct(pcfg)
+            if entry["desktop"]["profile_requires_direct"]:
+                entry["gaps"].append("the native queue cannot apply this profile's model or reasoning effort")
             if entry["desktop"]["status"] != "compatible":
                 entry["gaps"].append("desktop queue compatibility not confirmed; check desktop.status and desktop.missing")
         hs_entry: dict[str, Any] = {"status": "not_checked"}

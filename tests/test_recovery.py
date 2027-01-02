@@ -77,6 +77,36 @@ class A04CrashWindows(XBTestCase):
                 self.assertEqual(len(x.business(engine)), 1)
                 x.stop_service()
 
+    def test_held_read_only_requires_current_isolation_consent(self) -> None:
+        self._check_held_isolation(False)
+
+    def test_held_read_only_does_not_trust_text_as_isolation_consent(self) -> None:
+        self._check_held_isolation("false")
+
+    def _check_held_isolation(self, verified) -> None:
+        x = self.x
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                x.start_service("crash_after_accept_commit")
+                rid = "isolation-" + engine
+                self.assertError(x.submit(engine, "review", request_id=rid, expect_ok=False), "service_unavailable")
+                self.assertEqual(x.service.wait(15), 86)
+                path = x.home / "config.json"
+                cfg = json.loads(path.read_text())
+                cfg["engines"][engine]["isolation_verified"] = verified
+                path.write_text(json.dumps(cfg))
+                x.start_service()
+                held = x.cli("status", "--request-id", rid, "--json").data
+                self.assertError(x.submit(engine, "review", request_id=rid, expect_ok=False), "isolation_unverified")
+                self.assertEqual(x.status(held["job_id"])["hold"], "service_restarted")
+                self.assertFalse(x.sim_log(engine))
+                j = x.job(engine, "review", request_id=rid, extra=("--accept-unverified-isolation",))
+                self.assertEqual(j, held["job_id"])
+                x.wait_state(j, {"completed"})
+                self.assertEqual(x.job(engine, "review", request_id=rid), j)
+                self.assertEqual(len(x.business(engine)), 1)
+                x.stop_service()
+
     def test_crash_after_intent(self) -> None:
         x = self.x
         for engine in ENGINES:
@@ -233,6 +263,34 @@ class DoctorOffline(XBTestCase):
         self.assertError(res, "isolation_unverified", 4)
         ok = x.submit("agy", "hi", extra=("--accept-unverified-isolation",))
         x.wait_state(ok.data["job_id"], {"completed"})
+
+    def test_only_boolean_true_verifies_isolation(self) -> None:
+        x = self.x
+        path = x.home / "config.json"
+        cfg = json.loads(path.read_text())
+        for engine in ENGINES:
+            cfg["engines"][engine]["profiles"] = {"check": {"isolation_verified": True}}
+        path.write_text(json.dumps(cfg))
+        x.start_service()
+        args = ("--profile", "check")
+        for engine, value in (("agy", "false"), ("codex", 1)):
+            cfg["engines"][engine]["profiles"]["check"]["isolation_verified"] = value
+        path.write_text(json.dumps(cfg))
+        for engine in ENGINES:
+            with self.subTest(engine=engine):
+                report = x.cli("doctor", engine, *args, "--json").data["engines"][engine]
+                self.assertIs(report["isolation_verified"], False)
+                self.assertError(x.submit(engine, "stop", extra=args, expect_ok=False), "binding_mismatch")
+                self.assertFalse(x.sim_log(engine))
+                j = x.job(engine, "allowed", extra=(*args, "--access", "full"))
+                x.wait_state(j, {"completed"})
+        x.stop_service()
+        x.start_service()
+        for engine in ENGINES:
+            self.assertError(x.submit(engine, "still unverified", extra=args, expect_ok=False), "isolation_unverified")
+            j = x.job(engine, "allowed", extra=(*args, "--accept-unverified-isolation"))
+            x.wait_state(j, {"completed"})
+            self.assertEqual(len(x.business(engine)), 2)
 
 
 class EngineStopMode(XBTestCase):

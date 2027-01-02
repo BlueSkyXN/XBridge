@@ -210,12 +210,102 @@ def engine_profile(cfg: dict[str, Any], engine: str, profile: str = "default") -
             )
     if base.get("protocol") not in ("acp", "codex"):
         raise XBError("invalid_argument", f"engine {engine!r} has unsupported protocol {base.get('protocol')!r}")
-    if not base.get("command"):
-        raise XBError("invalid_argument", f"engine {engine!r} has no command")
+    command = base.get("command")
+    if not isinstance(command, list) or not command or not all(isinstance(s, str) for s in command):
+        raise XBError("invalid_argument", f"engine {engine!r} needs a command array of strings")
+    arguments = base.get("args_by_access")
+    if arguments is not None:
+        if not isinstance(arguments, dict):
+            raise XBError("invalid_argument", "args_by_access must be an object")
+        for access in ACCESS_LEVELS:
+            extra = arguments.get(access, [])
+            if not isinstance(extra, list) or not all(isinstance(s, str) for s in extra):
+                raise XBError("invalid_argument", f"args_by_access.{access} must be an array of strings")
     base["engine"] = engine
     base["profile"] = profile
+    # 仅信任 JSON 布尔 true。非空字符串（包括 "false"）和数字不能作为已验证的依据。
+    base["isolation_verified"] = base.get("isolation_verified") is True
     base["service_env_passthrough"] = cfg.get("service_env_passthrough") or []
     return base
+
+
+def codex_pins(pcfg: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """保留两处模型设置，避免未显式选模型时静默忽略矛盾的档案。"""
+    if pcfg["protocol"] != "codex":
+        return None, None, None
+    thread = pcfg.get("thread") or {}
+    if not isinstance(thread, dict):
+        raise XBError("invalid_argument", "thread must be an object")
+    config = thread.get("config") or {}
+    if not isinstance(config, dict):
+        raise XBError("invalid_argument", "thread.config must be an object")
+    pins = thread.get("model"), config.get("model"), config.get("model_reasoning_effort")
+    if any(v is not None and (not isinstance(v, str) or not v.strip()) for v in pins):
+        raise XBError("invalid_argument", "Codex model and reasoning effort must be non-empty strings or null")
+    return pins
+
+
+def profile_requires_direct(pcfg: dict[str, Any]) -> bool:
+    """Codex 原生队列只能提交输入，无法传递线程档案的模型和思考强度。"""
+    return any(codex_pins(pcfg))
+
+
+def _access_command(pcfg: dict[str, Any], access: str) -> list[str]:
+    command = pcfg["command"]
+    extra = (pcfg.get("args_by_access") or {}).get(access) or []
+    return [*command, *(arg for arg in extra if arg not in command)]
+
+
+def _flag_enabled(command: list[str], flag: str) -> bool:
+    # AGY 同时接受 -flag、--flag 和带布尔值的形式。只检查开关，不输出用户的命令行。
+    enabled = False
+    for arg in command[1:]:
+        if arg == "--" and flag == "sandbox":
+            break
+        name, sep, value = arg.partition("=")
+        if name in ("-" + flag, "--" + flag):
+            if flag == "sandbox":
+                enabled = not sep or value.lower() in ("true", "t", "1")
+            elif not sep or value.lower() not in ("false", "f", "0"):
+                return True
+    return enabled
+
+
+def agy_access_flags(pcfg: dict[str, Any]) -> dict[str, dict[str, bool]]:
+    flags = {}
+    for access in ACCESS_LEVELS:
+        command = _access_command(pcfg, access)
+        flags[access] = {
+            "sandbox": _flag_enabled(command, "sandbox"),
+            "skip_permissions": _flag_enabled(command, "dangerously-skip-permissions"),
+        }
+    return flags
+
+
+def command_for_access(pcfg: dict[str, Any], access: str) -> list[str]:
+    command = _access_command(pcfg, access)
+    if (access == "read-only" and pcfg["protocol"] == "acp"
+            and _flag_enabled(command, "dangerously-skip-permissions")):
+        raise XBError(
+            "permission_denied",
+            "read-only cannot run with --dangerously-skip-permissions",
+            next_step="move --dangerously-skip-permissions to args_by_access.full only",
+        )
+    if (access == "read-only" and pcfg["engine"] == "agy" and pcfg["protocol"] == "acp"
+            and not _flag_enabled(command, "sandbox")):
+        raise XBError(
+            "permission_denied", "AGY read-only requires --sandbox",
+            next_step="enable --sandbox in args_by_access.read-only",
+        )
+    return command
+
+
+def dispatch_settings(pcfg: dict[str, Any], access: str) -> tuple:
+    """只比较本次派送的约束，不把命令、环境变量或配置快照写入任务。"""
+    verified = access == "read-only" and pcfg["isolation_verified"]
+    if pcfg["protocol"] == "acp":
+        return "acp", verified, agy_access_flags(pcfg)[access]
+    return "codex", verified, codex_pins(pcfg), (pcfg.get("sandbox_by_access") or {}).get(access)
 
 
 def _inherited_env(cfg: dict[str, Any]) -> dict[str, str]:

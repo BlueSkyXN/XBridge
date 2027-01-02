@@ -249,6 +249,7 @@ class CodexHost(Host):
         sandbox = res.get("sandbox")
         return {
             "model": res.get("model"),
+            "reasoningEffort": res.get("reasoningEffort"),
             "cwd": res.get("cwd"),
             "sandbox": sandbox.get("type") if isinstance(sandbox, dict) else sandbox,
             "sandbox_network": sandbox.get("networkAccess") if isinstance(sandbox, dict) else None,
