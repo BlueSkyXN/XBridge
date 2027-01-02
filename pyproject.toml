@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xbridge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local single-user bridge that holds native AGY (ACP) and Codex (App Server) stdio sessions on behalf of short-lived callers."
 readme = "README.md"
 license = {file = "LICENSE"}

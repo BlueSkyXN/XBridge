@@ -19,7 +19,7 @@ XBridge 让一个客户端通过统一的本机命令行，无头控制另一个
 
 ## 使用前须知
 
-本文对应当前源码。[v0.1.0 发布包](https://github.com/BlueSkyXN/XBridge/releases/tag/v0.1.0) 没有 `wait`、`submit --respond` 或内置的 Codex `questions` 档案。使用下文的[无头控制示例](#无头控制)前，先用所选插件的 `wait --help` 和 `submit --help` 核对命令。已有旧服务时，先按[升级步骤](#从旧版升级)切换。
+本文对应 v0.2.0 及之后的源码。[v0.1.0 发布包](https://github.com/BlueSkyXN/XBridge/releases/tag/v0.1.0) 没有 `wait`、`submit --respond` 或内置的 Codex `questions` 档案。使用下文的[无头控制示例](#无头控制)前，先用所选插件的 `wait --help` 和 `submit --help` 核对命令。已有旧服务时，先按[升级步骤](#从旧版升级)切换。
 
 - `doctor` 检查环境，`submit` 派单或控制任务，`status` 查看状态，`wait` 等待一个或多个任务，`watch` 查看事件流，`result` 取回结果，`cancel` 取消任务。
 - `doctor ENGINE --plan ACTION` 预览协议路径。Codex 桌面队列依赖实验性 `thread/queue/*`，可能需要在原生客户端打开线程或继续已暂停的队列。投递结果不明确时暂停后续派送，避免重复执行。
@@ -186,7 +186,7 @@ xbridge --client-id A_ID submit codex --handoff AGY_JOB --route direct --cwd /pa
 
 ## 从旧版升级
 
-Claude Code 和 Codex 默认共用 `~/.xbridge` 下的服务和状态库。**公开版 v0.1.0 和本版都使用状态库 v2**，旧版仍能启动服务并写入同一个库。两者的程序版本字段也可能都显示 `0.1.0`。
+Claude Code 和 Codex 默认共用 `~/.xbridge` 下的服务和状态库。**v0.1.0、v0.2.0 和当前源码都使用状态库 v2**，旧版仍能启动服务并写入同一个库。v0.2.0 起程序版本字段显示 `0.2.0`。v0.1.0 发布包和 v0.2.0 之前的开发快照都显示 `0.1.0`，两者只能靠 `wait --help` 区分。
 
 若 Codex 任务在旧版 XBridge 中断连且仍待核对，首次 `--reconcile` 前先用 `xbridge result JOB --json` 记下 `attempt_id`、原生线程和轮次 ID 及当时的 `gaps`。重查会更新缺口。用 `xbridge watch JOB --no-follow --jsonl` 回看同次断连前的 `functionCallOutput`。
 
@@ -215,4 +215,4 @@ python3 -m unittest discover -s tests -t .
 
 ## 许可证
 
-XBridge 采用 [MIT 许可证](LICENSE)，适用于 v0.1.0 和当前源码。分发软件副本或其重要部分时，请一并保留版权和许可声明。
+XBridge 采用 [MIT 许可证](LICENSE)，适用于所有发布版本和源码。v0.2.0 起的插件压缩包内含 `LICENSE`，v0.1.0 的压缩包不含该文件，许可证作为发布页的单独附件提供。分发软件副本或其重要部分时，请一并保留版权和许可声明。
