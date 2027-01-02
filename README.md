@@ -188,11 +188,15 @@ xbridge --client-id A_ID submit codex --handoff AGY_JOB --route direct --cwd /pa
 
 Claude Code 和 Codex 默认共用 `~/.xbridge` 下的服务和状态库。**公开版 v0.1.0 和本版都使用状态库 v2**，旧版仍能启动服务并写入同一个库。两者的程序版本字段也可能都显示 `0.1.0`。
 
+若 Codex 任务在旧版 XBridge 中断连且仍待核对，首次 `--reconcile` 前先用 `xbridge result JOB --json` 记下 `attempt_id`、原生线程和轮次 ID 及当时的 `gaps`。重查会更新缺口。用 `xbridge watch JOB --no-follow --jsonl` 回看同次断连前的 `functionCallOutput`。
+
+若本地只有类型和 ID，原生同轮历史又缺少该条目或也只剩类型和 ID，就无法区分委派和普通工具回执。此时结果仍可能显示 `complete` 并交接成功。主控端应保留正文并先提示用户核实来源，不自行交接或重新派单。详见[结果核对规则](docs/contract.md#result)。
+
 1. 暂停两个宿主的新提交，用原版本 `xbridge status --all` 检查任务。待活动任务和队列处理完后执行 `xbridge service stop`。若返回 `session_busy`，先处理剩余任务，避免强停。
 2. 将共用状态目录的插件和 CLI 一起切换到同一套代码，重新打开宿主会话。确认 `xbridge wait --help` 能显示用法，`xbridge submit --help` 列出了 `--respond`，再用新版 `xbridge service start` 启动服务。
 3. 用 `xbridge doctor --json` 检查服务和 `store.schema_version`。若本地帮助里有 `wait`，执行时却返回 `unknown operation 'wait'`，检查旧宿主是否又启动了旧服务，按上面步骤重新切换。
 
-升级保留已有结果及其完整性标记。旧版可能把 Codex 进度消息、同轮混入其他任务的回答或 AGY 空白回复记为 `complete`，这些记录仍可能通过 `--handoff`。交接旧任务前，请用 `xbridge result JOB --json` 核对正文。若同一轮还有其他输入，请先回到原生线程确认回答归属。旧版通过 `--reconcile` 找回的结果还可能缺少问答取消或审批拒绝记录，请用 `xbridge watch JOB --no-follow` 核对原事件。
+升级保留已结算的结果及其完整性标记。旧版可能把 Codex 进度消息、同轮混入其他任务的回答或 AGY 空白回复记为 `complete`，这些记录仍可能通过 `--handoff`。交接旧任务前，请用 `xbridge result JOB --json` 核对正文。若同一轮还有其他输入，请先回到原生线程确认回答归属。旧版通过 `--reconcile` 找回的结果还可能缺少问答取消或审批拒绝记录，请用 `xbridge watch JOB --no-follow` 核对原事件。
 
 只有更早的 v1 状态库才涉及 v1 → v2 迁移。服务首次以写入方式打开时，在事务中增加协作字段。仅支持 v1 的运行时无法写入 v2。迁移失败时保留原状态目录，排除故障后再启动。
 

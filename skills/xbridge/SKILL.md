@@ -44,7 +44,7 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --help
 - 桌面排队前查看 `doctor codex --plan desktop --json` 中的 `engines.codex.desktop`。若 `status` 为 `incompatible` 或 `unavailable`，告知用户具体缺口，停止提交。自定义启动器的 `unverified` 需要以派送前的实际检查为准。编辑、提至队首或撤回前留意 `controls` 中对应的能力。
 - 向已有 Codex 对话追加下一轮，用 `submit codex --native-session THREAD_ID --cwd DIR --route desktop`，加上正文、唯一请求 ID 和 `--json`。桌面持有当前轮时，当前轮的插话和停止交给桌面处理。
 - 独立分支用 `submit ENGINE --fork JOB`。Codex 复制到指定轮，AGY 从当前会话分支。跨引擎用 `submit ENGINE --handoff JOB --cwd DIR`，只带所选已完成任务的最终可见回复。先检查内容和授权范围。两者都要提供新任务正文。
-- 升级后旧结果沿用当时的完整性标记。交接前用 `result` 核对实际正文，排除空白和仅有进度的消息。交接任务若在发送前被拒绝或撤回，先核对来源和投递状态，原生线程 ID 本身不能证明交接已完成。
+- 升级后旧结果沿用当时的完整性标记。交接前按第 4 节核对正文和来源，排除空白和仅有进度的消息。交接任务若在发送前被拒绝或撤回，先核对来源和投递状态，原生线程 ID 本身不能证明交接已完成。
 
 ## 3. 等待与接回
 
@@ -91,9 +91,16 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --client-id ID result JOB --json
 ```
 
 - 退出码 10 表示任务还没结束，回到第 3 节。
-- 退出码 8 且 `gaps` 含 `turn_history_unverified` 时，Codex 已返回正文，同轮记录待核实。按第 7 节用 `--reconcile` 核对原任务，不重发。仅在 `state=completed` 且 `completeness=complete` 时交接。
-- `text` 是 Agent 的最终回复，`final` 表示是否已到终态，`completeness` 为 `complete` / `partial` / `missing`，`gaps` 列出缺口（例如 `tool_calls_unfinished`、`empty_reply`、`permission_refused_during_turn`）。
+- 退出码 8 且 `gaps` 含 `turn_history_unverified` 时，Codex 已返回正文，同轮记录待核实。按第 7 节用 `--reconcile` 核对原任务，不重发。
+- `text` 是当前保存的正文，`final` 表示是否已到终态，`completeness` 为 `complete` / `partial` / `missing`，`gaps` 列出缺口（例如 `tool_calls_unfinished`、`empty_reply`、`permission_refused_during_turn`）。
+- 交接前重新读取 `result`，仅在 `state=completed` 且 `completeness=complete` 时交接。若同轮历史显示不同文字，已有的实时终稿仍优先。仅从历史暂存的正文可能在核实后更新。
 - `result` 只是执行回执。向用户汇报前，按用户的原始目标核对内容，并如实带上 `completeness` 和 `gaps`，不要把 `partial` 说成完成。
+
+### 接回在旧版 XBridge 中断连的 Codex 任务
+
+1. 首次 `--reconcile` 前，用 `status JOB --json` 和 `result JOB --json` 核对同一次执行。若 `delivery=acknowledged`、已有正文且 `gaps` 含 `connection_lost` 却没有 `turn_history_unverified`，记下任务 ID、`attempt_id`、原生线程和轮次 ID，以及当时的缺口。
+2. 运行 `xbridge --client-id ID watch JOB --no-follow --jsonl`，退出码为 8 时也要读事件。按同一 `event.attempt_id` 找到 `data.reason=connection_lost` 的事件，记下断连前 `data.type=functionCallOutput` 的条目 ID（`data.id`）。重查会更新 `gaps`，接手时要结合之前记下的线索。不能仅凭条目类型和 ID 判断版本或认定发生过委派。
+3. 若本地只有类型和 ID，原生同轮历史又缺少该条目或也只剩 `type` 和 `id`，请先提示用户「这段回复可能混入其他委派，请核对原线程和轮次后再决定是否交接」，附上对应 ID。无法查看原生记录时也请用户核实。保留正文，来源未核实前即使显示 `complete` 也不要自行 `--handoff` 或重新派单。明确是普通工具回执时按常规处理，已有 `shared_turn` 时不交接。
 
 ## 5. 在同一会话继续
 
@@ -128,7 +135,7 @@ python3 -I -B "<SKILL_DIR>/scripts/run.py" --client-id ID cancel JOB --request-i
 
 | 情况 | 做法 |
 |---|---|
-| `state` 为 `delivery_unknown` / `outcome_unknown` | **不要重发**。有消息 ID 的 Codex 任务可用 `submit codex --reconcile JOB --request-id REQ --json` 只查原生队列与历史。仍无法确认时告知用户。仅在用户同意放弃后执行 `cancel`。放弃只解除 XBridge 冻结，原生队列里的消息仍可能执行 |
+| `state` 为 `delivery_unknown` / `outcome_unknown` | **不要重发**。若 Codex 任务在旧版 XBridge 中断连，先按第 4 节记录核对线索。有消息 ID 的 Codex 任务可用 `submit codex --reconcile JOB --request-id REQ --json` 只查原生队列与历史。仍无法确认时告知用户。仅在用户同意放弃后执行 `cancel`。放弃只解除 XBridge 冻结，原生队列里的消息仍可能执行 |
 | `hold: service_restarted` | 服务重启过，任务还没发出。用原请求 ID 重跑原来的 `submit` 命令即可放行 |
 | `session_frozen` 不为空 | 该会话暂停派送。按 `session_frozen.job_id` 处理对应任务。未知状态遵循本表 `delivery_unknown` / `outcome_unknown` 的规则。已终态时先核对异常，确认后执行 `cancel` 表示已知悉，解冻后仍以实际完整性为准 |
 | `not_controller` / `stale_controller` | 会话由别的调用端控制。只有用户明确要求接手时，才加 `--take-control --expect-epoch N`，N 取自 `status` 的 `controller.epoch` |

@@ -193,7 +193,9 @@ Codex 已返回最终正文，但终态条目为空且无法核实同轮历史�
 
 已确认轮次的 Codex 连接在终态前断开时，已收到的正文也可按原任务继续核对。历史暂时缺少答复时保留原文和来源。标记为 `partial_answer` 的阶段性文字或未完成文本流不能作为最终答复交接。后续历史省略已识别的委派或其他输入时，仍保留 `shared_turn`。
 
-用 `xbridge submit codex --reconcile JOB --request-id CHECK_ID --json` 核对原任务，再查 `wait` 和 `result`。每次核对只查一遍原轮次，不重新派送。记录仍不完整时保留待核实状态，稍后再次核对请换用新的控制请求 ID。只有核实为 `completed` 且 `complete` 后才能交接原正文。
+用 `xbridge submit codex --reconcile JOB --request-id CHECK_ID --json` 核对原任务，再查 `wait` 和 `result`。每次核对只查一遍原轮次，不重新派送。记录仍不完整时保留待核实状态，稍后再次核对请换用新的控制请求 ID。交接使用核实后 `result.text` 中的正文，要求 `state=completed` 且 `completeness=complete`。
+
+若已收到实时最终答复，后来同轮历史显示的正文不同，仍保留实时终稿和原来源。若仅有历史暂存的正文（`evidence.source=reconcile` 且 `gaps` 含 `turn_history_unverified`），同一输入的轮次记录补齐并核实后，优先使用该轮最后一条有效的 `final_answer`。
 
 Codex 同一轮若还收到其他用户消息、跨线程委派或自动化任务，`gaps` 会包含 `shared_turn`。此时即使任务已 `completed`，有正文的结果也只标为 `partial`，`--handoff` 返回 `wrong_target`。请先核对原生轮次。本任务通过 `--steer` 发出的插话和普通工具回执不触发此限制。
 
@@ -203,7 +205,11 @@ Codex 同一轮若还收到其他用户消息、跨线程委派或自动化任�
 
 待核实期间，若后一次历史漏掉先前未结束的工具，原任务继续保留 `turn_history_unverified`，可稍后再次核对。每个工具都需要同轮、同类型、同 ID 的结束记录。若旧版待核实结果只留下 `tool_calls_unfinished`，没有保存未结束工具的身份，重查时仍保留该缺口，不能交接。
 
-`result` 读取已经保存的判定。升级不会重新结算旧结果，`--handoff` 仍按库中保存的结果和完整性判断。旧版断连时若只留下 `functionCallOutput` 的类型和 ID，原生历史也缺少该条目，重查无法区分委派和普通工具回执。这类结果即使显示 `complete`，交接前也请核对原生轮次和正文，详见[升级说明](../README.md#从旧版升级)。
+若 Codex 任务在旧版 XBridge 中断连，且 `state=outcome_unknown`、`delivery=acknowledged` 并已有正文，首次重查前请核对 `status` 和 `result` 的 `attempt_id`，以及 `result.evidence` 里的 `native_session_id` 和 `native_turn_id`。若 `gaps` 含 `connection_lost` 却没有 `turn_history_unverified`，记下这项线索。重查会更新 `gaps`，不能仅凭当前标记判断任务版本或来源。
+
+从 `xbridge watch JOB --no-follow --jsonl` 的输出中筛选同一 `event.attempt_id`。找到 `data.reason=connection_lost` 的 `job.outcome_unknown` 事件，再查看此前 `item.started` 或 `item.completed` 中 `data.type=functionCallOutput` 的 `data.id`。若本地只有类型和 ID，原生同轮历史又省略了该条目或也只剩类型和 ID，重查无法区分委派与普通工具回执。`evidence.source` 只说明正文从哪里取得，不能证明该轮没有其他输入。
+
+服务按保存的结果和完整性判断 `--handoff`，不区分人工和自动调用。上述来源不明的旧任务可能显示 `complete` 并交接成功。主控端应保留正文，先提示用户核对原生同轮的条目来源，不自行交接或重新派单。升级不会重新结算旧结果，详见[升级说明](../README.md#从旧版升级)。
 
 AGY 1.6.4 在无法选定模型时可能只返回一条执行器初始化失败的警告，仍以 `end_turn` 结束。对仅含这条已知诊断且没有工具调用和用量的单次请求，XBridge 保留原始事件和 `stop_reason`，标记为 `failed`、`engine_unavailable` 和 `missing`，不把警告作为答案交接。
 
